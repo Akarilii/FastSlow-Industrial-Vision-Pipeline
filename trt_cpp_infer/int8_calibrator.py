@@ -110,6 +110,44 @@ class PCBEntropyCalibrator(trt.IInt8EntropyCalibrator2):
             f.write(cache)
 
 
+class PCBMinMaxCalibrator(trt.IInt8MinMaxCalibrator):
+    def __init__(self, img_paths, cache_file: str, batch_size: int = 1, imgsz: int = 640):
+        super().__init__()
+        self.img_paths = img_paths
+        self.cache_file = cache_file
+        self.batch_size = batch_size
+        self.imgsz = imgsz
+        self.current_index = 0
+        self.device_input = torch.empty(
+            (batch_size, 3, imgsz, imgsz), dtype=torch.float32, device="cuda"
+        )
+
+    def get_batch_size(self):
+        return self.batch_size
+
+    def get_batch(self, names):
+        if self.current_index + self.batch_size > len(self.img_paths):
+            return None
+        batch_imgs = self.img_paths[self.current_index : self.current_index + self.batch_size]
+        self.current_index += self.batch_size
+        host_batch = np.stack([preprocess_letterbox(p, self.imgsz) for p in batch_imgs], axis=0)
+        self.device_input.copy_(torch.from_numpy(host_batch), non_blocking=False)
+        torch.cuda.synchronize()
+        return [int(self.device_input.data_ptr())]
+
+    def read_calibration_cache(self):
+        if os.path.exists(self.cache_file):
+            print(f"[Calibrator] Reading existing cache: {self.cache_file}")
+            with open(self.cache_file, "rb") as f:
+                return f.read()
+        return None
+
+    def write_calibration_cache(self, cache):
+        print(f"[Calibrator] Writing calibration cache to: {self.cache_file}")
+        with open(self.cache_file, "wb") as f:
+            f.write(cache)
+
+
 def build_int8_engine(
     onnx_path: str,
     engine_path: str,
@@ -117,9 +155,10 @@ def build_int8_engine(
     img_dir: str,
     lbl_dir: str,
     num_calib: int = 500,
-    batch_size: int = 8,
+    batch_size: int = 1,
     imgsz: int = 640,
     fp16_head: bool = False,
+    calib_type: str = "entropy",
 ):
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
@@ -138,23 +177,33 @@ def build_int8_engine(
     config.set_flag(trt.BuilderFlag.FP16)  # Allow FP16 fallback for sensitive layers
 
     if fp16_head:
-        # Mixed precision: keep final Detect head layers in FP16 to protect small-box regression
-        config.set_flag(trt.BuilderFlag.PREFER_PRECISION_CONSTRAINTS)
+        # Mixed precision: keep stem (/model.0), C2PSA attention (/model.10), and Detect head (/model.23, /model.29) in FP16
+        # to eliminate small-object quantization distortion while preserving INT8 speedup in Backbone & Neck.
+        config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
         protected = 0
+        skip_types = {trt.LayerType.CONSTANT, trt.LayerType.SHAPE, trt.LayerType.SHUFFLE, trt.LayerType.SLICE, trt.LayerType.CONCATENATION}
         for i in range(network.num_layers):
             layer = network.get_layer(i)
+            if layer.type in skip_types:
+                continue
             lname = layer.name.lower()
-            if any(k in lname for k in ["cv2", "cv3", "dfl", "model.29", "model.23", "sigmoid", "softmax"]):
+            if any(k in lname for k in ["/model.0/", "/model.10/", "/model.23/", "/model.29/"]):
                 layer.precision = trt.DataType.HALF
                 for j in range(layer.num_outputs):
-                    layer.set_output_type(j, trt.DataType.HALF)
+                    out_t = layer.get_output(j)
+                    if out_t is not None and out_t.dtype in (trt.DataType.FLOAT, trt.DataType.HALF):
+                        layer.set_output_type(j, trt.DataType.HALF)
                 protected += 1
-        print(f"[Mixed Precision] Protected {protected} Detect-head layers in FP16.")
+        print(f"[Mixed Precision] Strictly protected {protected} sensitive layers (Stem/C2PSA/Detect) in FP16.")
 
     calib_imgs = sample_balanced_images(Path(img_dir), Path(lbl_dir), num_calib)
-    print(f"[Calibrator] Sampled {len(calib_imgs)} balanced calibration images across 8 classes.")
-    calibrator = PCBEntropyCalibrator(calib_imgs, cache_file, batch_size=batch_size, imgsz=imgsz)
+    print(f"[Calibrator] Sampled {len(calib_imgs)} balanced calibration images across 8 classes (batch_size={batch_size}, type={calib_type}).")
+    if calib_type == "minmax":
+        calibrator = PCBMinMaxCalibrator(calib_imgs, cache_file, batch_size=batch_size, imgsz=imgsz)
+    else:
+        calibrator = PCBEntropyCalibrator(calib_imgs, cache_file, batch_size=batch_size, imgsz=imgsz)
     config.int8_calibrator = calibrator
+    config.builder_optimization_level = 2
 
     print(f"[Builder] Building INT8 TensorRT 8.6 engine from {onnx_path} ...")
     serialized_engine = builder.build_serialized_network(network, config)
@@ -174,9 +223,10 @@ def main():
     parser.add_argument("--img-dir", type=str, default="/data/jinhao/datasets/PCB-DET/images/train")
     parser.add_argument("--lbl-dir", type=str, default="/data/jinhao/datasets/PCB-DET/labels/train")
     parser.add_argument("--num-calib", type=int, default=500)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--fp16-head", action="store_true")
+    parser.add_argument("--calib-type", type=str, default="minmax", choices=["entropy", "minmax"])
     args = parser.parse_args()
 
     build_int8_engine(
@@ -189,6 +239,7 @@ def main():
         batch_size=args.batch_size,
         imgsz=args.imgsz,
         fp16_head=args.fp16_head,
+        calib_type=args.calib_type,
     )
 
 
