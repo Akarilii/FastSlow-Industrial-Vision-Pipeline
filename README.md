@@ -9,6 +9,12 @@ An end-to-end **Fast-Slow Collaborative Industrial Vision Quality Inspection Sys
 
 ---
 
+## Visual Acceptance Dashboard (RTX 2080 Ti `sm_75`)
+
+![Quantitative Benchmark Dashboard](assets/benchmark_dashboard.png)
+
+---
+
 ## System Architecture
 
 ```mermaid
@@ -86,7 +92,8 @@ During live end-to-end verification on RTX 2080 Ti (`sm_75`), inspecting the raw
 ```text
 FastSlow-Industrial-Vision-Pipeline/
 ├── assets/
-│   └── demo.gif                        # Split-screen Fast-Slow conveyor demo (8.74 MB)
+│   ├── demo.gif                        # Split-screen Fast-Slow conveyor demo (8.74 MB)
+│   └── benchmark_dashboard.png         # 2x2 quantitative acceptance dashboard
 ├── yolo_train/                         # PCB-DET EDA, P2 ablation, bad case visualization
 │   ├── eda_pcb.py
 │   ├── train_pcb.py
