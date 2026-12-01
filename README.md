@@ -1,115 +1,127 @@
 # FastSlow-Industrial-Vision-Pipeline
 
-> 面向工业 AOI 产线的**高精度微小缺陷检测 + C++17 TensorRT 8.6 高性能异步推理**（项目二前半段 · 快路径已 100% 闭环；后半段将与 `Qwen2.5-VL-3B` 慢路径合体构建快慢协同巡检网关）。
+An end-to-end **Fast-Slow Collaborative Industrial Vision Quality Inspection System** built and benchmarked on **NVIDIA RTX 2080 Ti (11 GB, Turing `sm_75`)**, uniting:
+1. **Fast Path (Edge Small-Object Detector)**: `YOLOv11s` trained on `PCB-DET` (9,666 images, 8 PCB defect classes, 88.5% small objects `<32×32 px`), deployed with **C++17 + TensorRT 8.6** (`FP16` / `INT8-Mixed` with RAII, pinned memory, `cudaMemcpyAsync`, `enqueueV3`) reaching **302.3 FPS (`3.308 ms`)** at `batch=1`.
+2. **Slow Path (Industrial VLM Verifier)**: `Qwen2.5-VL-3B` (from [`Industrial-Defect-Qwen2.5VL`](https://github.com/Akarilii/Industrial-Defect-Qwen2.5VL), SFT + On-policy DPO anti-hallucination) adapted on 800 PCB ROI crops, quantized (`llmcompressor` W4A16 Int4 `3.17 GB` for Ampere+ / `vLLM` 4-bit BnB NF4 `4.81 GB` on Turing `sm_75`), and served asynchronously via **vLLM Continuous Batching + PagedAttention**.
+3. **Async Fast-Slow Routing Gateway (`FastAPI` + `ByteTrack`)**: Non-blocking confidence routing (`>0.65` fast direct alert, `[0.25, 0.65]` zoomed ROI → async slow path), `ByteTrack` `track_id` 5-second cooldown deduplication, and bounded `asyncio.Queue` backpressure degradation — achieving **96.78% VLM peak shaving** across a 3,600-frame simulated conveyor video.
+
+![Fast-Slow Collaborative PCB Inspection Demo](assets/demo.gif)
 
 ---
 
-## 1. 项目亮点与核心实测成果（RTX 2080 Ti `sm_75`）
+## System Architecture
 
-* **数据驱动的问题定位（EDA）**：在工业 `PCB-DET` 数据集（9,666 张 `640×640` 图像，8 类缺陷，train/val/test 8:1:1）量化统计出 **`<32×32` 小目标占比 88.5%、`<16×16` 极小目标占比 49.1%**，除 `scratch`（3.9%）外其余 7 类小目标占比达 `94%–100%`。
-* **受控消融与精度-速度 Trade-off**：设计 `YOLOv11s-P2`（引入 `stride=4, 160×160` 微小目标检测头）与增强策略对比实验；在独立 `test` 集（980 图 / 5,082 框）系统分析小目标涨点与大目标/算力开销的权衡，选定最优高速部署权重。
-* **TensorRT 8.6 INT8 量化排障与混合精度恢复**：针对 `YOLOv11s` 全层 INT8 熵校准掉点 `10.4%` 的真实工程问题，定位到 **`batch=8` 校准步长失配 + `C2PSA` 注意力层 / `Detect` 头动态范围过大** 两大根因；改用 `batch=1` 500 图类别均衡 `IInt8MinMaxCalibrator` + 92 个敏感层（Stem / C2PSA / Detect）FP16 回退，将 `mAP@0.5` 从 `0.806` 救回 **`0.899`（+9.3%）**，其中 `missinghole` 从 `0.586 → 0.943`、`pinhole` 从 `0.717 → 0.913`。
-* **纯 C++17 高性能异步推理工程**：基于 `CMake + OpenCV 4.10 + CUDA 12 + TensorRT 8.6`，实现 RAII 显存管理、**`cudaMallocHost` 锁页内存（Pinned Memory）**、`cudaMemcpyAsync` + `enqueueV3` 异步流与自适应多头后处理 NMS；与 PyTorch 单图精度完全对齐（置信度误差 `≤ 0.0011`、坐标误差 `≤ 0.7 px`），端到端延迟压至 **`3.21 ms / 312.0 FPS`（相对 PyTorch FP32 提速 `3.72×`，显存降低 `42.4%`）**。
+```mermaid
+flowchart LR
+    CAM["Industrial Camera Stream<br/>(640x640 @ 30+ FPS)"] --> FAST["Fast Path<br/>YOLOv11s (C++ TRT 8.6 / ByteTrack)"]
+    FAST -->|"conf > 0.65"| ALERT["Fast Direct Alert<br/>(Zero Blocking)"]
+    FAST -->|"conf in [0.25, 0.65]"| DEDUP["ByteTrack track_id<br/>5s Cooldown Dedup"]
+    DEDUP -->|"Duplicate Track"| SKIP["Skip Redundant VLM Call<br/>(6,542 Skipped / 3,600 Frames)"]
+    DEDUP -->|"New Ambiguous Track"| Q["Bounded asyncio.Queue<br/>(Backpressure Degrade if Full)"]
+    Q -->|"Zoomed 196x196 ROI"| SLOW["Slow Path<br/>vLLM Qwen2.5-VL-3B 4-bit<br/>(Continuous Batching)"]
+    SLOW -->|"Structured JSON Diagnosis"| MES["MES Async Ticket Reconciliation<br/>& Live Dashboard"]
+```
 
 ---
 
-## 2. 工程目录结构
+## 1. Fast Path: `PCB-DET` Small-Object Ablation (`YOLOv11s`)
+
+Dataset: **PCB-DET** (`9,666` images `640×640`, `train 7,693 / val 993 / test 980`, `8` defect classes; `88.5%` boxes `<32×32 px`, `49.1%` `<16×16 px`).
+
+| Experiment | Configuration | Params | GFLOPs | Val mAP@0.5 | Val mAP@0.5:0.95 | Test mAP@0.5 | Test mAP@0.5:0.95 | Decision |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Exp 0** | `YOLOv11s` Baseline (`P3/P4/P5`) | 9.42M | 21.4 | 0.882 | 0.430 | **0.910** | **0.464** | **Selected for Fast Path** |
+| **Exp 1** | `+ P2 (160×160)` Small-Object Head | 9.56M | 28.7 | **0.898** | **0.439** | 0.907 | 0.464 | +0.5%~+1.9% on 6/7 small classes, -4.9% on large `scratch`, +47% latency |
+| **Exp 2** | `+ P2 + flipud + box=8.5 + dfl=2.0 + cos_lr` | 9.56M | 28.7 | 0.880 | 0.427 | 0.892 | 0.451 | Negative ablation (over-weighted box loss hurt localization) |
+
+---
+
+## 2. C++17 & TensorRT 8.6 Four-Backend Acceleration Benchmark
+
+Hardware: **RTX 2080 Ti (11 GB, `sm_75`)**, `batch=1`, `imgsz=640×640`, 50 warmup + 500 `PCB-DET/test` images (`trt_cpp_infer/`).
+
+| Backend | Precision | Avg Latency (ms) | P99 Latency (ms) | Throughput (FPS) | VRAM (MiB) | Test mAP@0.5 | Speedup |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| PyTorch (`ultralytics`) | FP32 | 11.933 | 12.894 | 83.8 | 354 | 0.910 | 1.00× |
+| ONNXRuntime GPU | FP32 | 7.214 | 7.532 | 138.6 | — | 0.910 | 1.65× |
+| **C++17 TensorRT 8.6** | **FP16** | **3.308** | **3.426** | **302.3** | **210** | **0.909 (-0.1%)** | **3.61×** |
+| **C++17 TensorRT 8.6** | **INT8-Mixed** | **3.206** | **3.345** | **312.0** | **204** | **0.899 (-1.1%)** | **3.72×** |
+
+> **INT8 Mixed-Precision Calibration Finding**: Pure INT8 (`batch=8`, Entropy calibrator) suffered a `-10.4%` mAP@0.5 drop (`0.910 → 0.806`) on tiny `<16×16` PCB defects. Switching to a `batch=1` 500-image class-balanced `IInt8MinMaxCalibrator` and locking 92 sensitive layers (`/model.0/`, `/model.10/`, `/model.23/` detection head) to FP16 via `OBEY_PRECISION_CONSTRAINTS` recovered `mAP@0.5` to `0.899`. Single-image C++ vs PyTorch parity: confidence diff `≤ 0.0011`, bbox diff `≤ 0.7 px`.
+
+---
+
+## 3. Slow Path: `Qwen2.5-VL-3B` Quantization & `vLLM` Concurrency Benchmark
+
+Base model: `Qwen2.5-VL-3B-Industrial-Merged` (Project 1 SFT + On-policy DPO), further adapted on 800 PCB ROI crops (`loss 2.08 → 0.046`, `token_acc 98.17%`).
+
+- **Offline `llmcompressor` W4A16 Int4 (`vlm_serving/quantize_int4.py`)**: Quantized LLM Linear layers to `W4A16` while explicitly ignoring `re:.*visual.*` (ViT + PatchMerger) and `lm_head`, shrinking weights from **`7.10 GB → 3.17 GB`** (ready for Ampere `sm_80+` Marlin INT4 deployment).
+- **RTX 2080 Ti (`sm_75`) `vLLM 0.7.3` Serving**: Because `compressed-tensors` `W4A16` requires Marlin (`Min capability: 80 > 75`), we benchmarked `vLLM 0.7.3` with `--quantization bitsandbytes --load-format bitsandbytes --dtype half` (`VLLM_PLUGINS=""`, `4.81 GB` VRAM including PagedAttention KV cache) against local HF Transformers 4-bit NF4 (`3.50 GB` VRAM):
+
+| Engine | Quantization | Concurrency (`c`) | Avg TTFT (ms) | P95 TTFT (ms) | Total Throughput (tok/s) | 16-Req Wall Time (s) | Scaling vs `c=1` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| HF Transformers | 4-bit NF4 | 1 | **180.4** | — | 11.7 | — (serial) | 1.00× |
+| **vLLM 0.7.3** | **4-bit BnB + FP16** | **1** | 391.9 | 405.2 | 11.7 | 66.86 | 1.00× |
+| **vLLM 0.7.3** | **4-bit BnB + FP16** | **4** | 789.0 | 1067.9 | **39.9** | 19.60 | **3.41×** |
+| **vLLM 0.7.3** | **4-bit BnB + FP16** | **8** | 1668.7 | 1792.6 | **44.1** | **17.74** | **3.77×** |
+
+---
+
+## 4. End-to-End 3,600-Frame Fast-Slow System Benchmark
+
+Simulated 30 FPS PCB conveyor belt (`3,600` frames, 80 boards: 2,700 anomalous + 900 normal frames), GPU 0 running `YOLOv11s + ByteTrack` async-routed to live `vLLM` on GPU 2 (`pipeline_gateway/run_video_benchmark.py`).
+
+| Pipeline Mode | Main-Thread FPS | VLM Calls / 3,600 Frames | ByteTrack Dedup Skipped | VLM Peak Shaving | Avg VLM Latency |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Pure VLM (All Frames) | 0.17 FPS | 3,600 | 0 | 0.0% | 6,050 ms |
+| **Fast-Slow Collaborative (`[0.25, 0.65]` + 5s Dedup)** | **45.8 FPS** (**269×**) | **116** | **6,542** | **96.78%** | 6,050 ms (async, non-blocking) |
+
+### Key Hardware/Quantization Engineering Finding (`sm_75`)
+During live end-to-end verification on RTX 2080 Ti (`sm_75`), inspecting the raw JSON outputs of `vLLM --quantization bitsandbytes` revealed that `vLLM`'s `bitsandbytes` loader also quantized the `Qwen2_5_VisionTransformer` (ViT) layers to 4-bit NF4, causing visual embedding collapse (`vlm_filtered_fp = 0`, collapsing to a single defect prior across normal and defective ROIs). This experimentally confirms **why ViT & PatchMerger must be preserved in FP16 during quantization** — exactly as implemented in our `llmcompressor` `W4A16` script (`ignore=["re:.*visual.*", "lm_head"]`) for production Ampere/Hopper (`sm_80+`) Marlin serving.
+
+---
+
+## Repository Structure
 
 ```text
 FastSlow-Industrial-Vision-Pipeline/
-├── yolo_train/                     # 算法探索、消融实验与难例可视化
-│   ├── eda_pcb.py                  # PCB-DET 数据集体检脚本（类别/尺度分布）
-│   ├── eda_summary.png             # 训练集类别与 COCO 尺度占比可视化
-│   ├── yolo11s_p2.yaml             # 自定义 YOLOv11s-P2 (P2/4~P5/32) 网络结构
-│   ├── train_baseline.sh           # Exp 0 Baseline 训练脚本 (seed=42, batch=16)
-│   ├── train_p2.sh                 # Exp 1 +P2 检测头消融训练脚本
-│   ├── train_p2_aug.sh             # Exp 2 +P2+增强/损失加权反向消融脚本
-│   ├── find_bad_cases.py           # 独立 test 集典型漏检难例自动抓取脚本
-│   ├── compare_vis.py              # Baseline vs P2 并排可视化对比脚本
-│   ├── assets/                     # 混淆矩阵等评测图表
-│   └── bad_cases/                  # 6 组不同电路板的难例与前后对比图
-└── trt_cpp_infer/                  # TensorRT 8.6 量化与 C++17 异步推理工程
-    ├── export_and_ort_bench.py     # 静态简化 ONNX 导出 + PyTorch/ORT 数值对齐与压测
-    ├── int8_calibrator.py          # 500 图类别均衡 INT8 校准器（支持 Entropy/MinMax + 敏感层 FP16 混合精度）
-    ├── CMakeLists.txt              # 免 root 链接 Conda OpenCV 4.10 + CUDA 12 + TensorRT 8.6
-    ├── include/trt_detector.hpp    # RAII TensorRT 检测器接口（Pinned Memory + CUDA Stream）
-    └── src/
-        ├── trt_detector.cpp        # LetterBox 预处理、enqueueV3 异步推理、自适应输出解码与 NMS
-        └── main.cpp                # 单图可视化对齐 & 500 帧 Warmup 分阶段/P99 压测入口
+├── assets/
+│   └── demo.gif                        # Split-screen Fast-Slow conveyor demo (8.74 MB)
+├── yolo_train/                         # PCB-DET EDA, P2 ablation, bad case visualization
+│   ├── eda_pcb.py
+│   ├── train_pcb.py
+│   └── bad_cases/
+├── trt_cpp_infer/                      # ONNX export, TRT 8.6 FP16/INT8 calibrator, C++17 async engine
+│   ├── CMakeLists.txt
+│   ├── src/main.cpp
+│   ├── export_onnx.py
+│   ├── build_trt_int8.py
+│   └── benchmark_4backends.py
+├── vlm_serving/                        # PCB ROI adaptation, llmcompressor W4A16, vLLM serving & bench
+│   ├── build_pcb_roi_data.py
+│   ├── quantize_int4.py
+│   ├── start_vllm.sh
+│   ├── benchmark_vllm.py
+│   └── bench_hf_4bit.py
+└── pipeline_gateway/                   # FastAPI async Fast-Slow routing gateway & 3,600-frame benchmark
+    ├── app.py
+    ├── run_video_benchmark.py
+    └── e2e_benchmark.json
 ```
 
 ---
 
-## 3. PCB-DET 数据集 EDA 与涨点消融实验
+## Quick Start
 
-![PCB-DET EDA Summary](yolo_train/eda_summary.png)
-
-### 3.1 消融实验表（80 Epochs, `imgsz=640`, `batch=16`, `seed=42`, 单卡 RTX 2080 Ti）
-
-| 实验 | 架构与策略 | Params | GFLOPs | Val `mAP@0.5` | Val `mAP@0.5:0.95` | Test `mAP@0.5` | Test `mAP@0.5:0.95` |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Exp 0** | `YOLOv11s` Baseline (P3–P5, 8,400 anchors) | 9.42M | 21.4 | 0.882 | 0.430 | **0.910** | **0.464** |
-| **Exp 1** | `+ P2 (160×160)` 微小缺陷检测头 (34,000 anchors) | 9.56M | 28.7 | **0.898 (+1.6%)** | **0.439 (+0.9%)** | 0.907 | **0.464** |
-| **Exp 2** | `+ P2 + flipud / box=8.5 / dfl=2.0 / cos_lr` | 9.56M | 28.7 | 0.878 | 0.417 | 0.892 | 0.451 |
-
-**关键分析与部署择优结论**：
-1. **P2 头的真实收益**：`Exp 1` 在 `val` 上全指标全面涨点（`mAP@0.5 +1.6%`），且在 `test` 集的 7 个小目标类别中有 6 类 `mAP@0.5:0.95` 提升（`opencircuit +1.9%`、`shortcircuit +1.2%`、`pinhole +1.1%`、`falsecopper +0.8%`、`missinghole +0.5%`）。
-2. **精度-速度 Trade-off**：引入 `P2` 使锚点数增至 4 倍（`8,400 → 34,000`），导致计算量增加 `+34% GFLOPs`、推理耗时增加 `+47%`，且挤占了大目标 `scratch` 的优化权重（`test scratch mAP@0.5:0.95` 下降 `4.9%`）。
-3. **部署决策**：作为快慢协同流水线的**超高速快路径**，最终选定综合 `test mAP@0.5 = 0.910` 且算力更轻的 `Exp 0` 权重作为部署引擎（C++ 推理器通过动态解析引擎输出 Shape 同时兼容 P3–P5 与 P2–P5）。
-
----
-
-## 4. RTX 2080 Ti 四维推理后端公平压测对比
-
-测试条件：单卡 `RTX 2080 Ti (11GB, sm_75)`，统一 `batch=1, imgsz=640`，先 **Warmup 50 次**，再连续推理 **500 张 `PCB-DET/images/test` 真图**，统计包含预处理 + 推理 + 后处理 NMS 的**端到端耗时**与独立 `test` 集（980 图）`mAP`：
-
-| 推理后端 | 引擎体积 | 端到端平均耗时 (ms) | P99 延迟 (ms) | 吞吐 (FPS) | 进程峰值显存 (`nvidia-smi`) | Test `mAP@0.5` | Test `mAP@0.5:0.95` | 相对 PyTorch 加速 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **PyTorch FP32 (Python)** | 18.3 MB | 11.933 | 12.894 | 83.8 | 354 MiB | 0.910 | 0.464 | `1.00×` |
-| **ONNXRuntime GPU (Python)** | 36.2 MB | 7.214 | 7.532 | 138.6 | — | 0.910 | 0.464 | `1.65×` |
-| **TensorRT 8.6 FP16 (C++17)** | 21.8 MB | 3.308 | 3.426 | 302.3 | 210 MiB (`-40.7%`) | **0.909 (`-0.1%`)** | **0.465 (`+0.1%`)** | **`3.61×`** |
-| **TensorRT 8.6 INT8-Mixed (C++17)** | **17.5 MB** | **3.206** | **3.345** | **312.0** | **204 MiB (`-42.4%`)** | **0.899 (`-1.1%`)** | 0.453 | **`3.72×`** |
-
-> **C++17 分阶段耗时拆解（TRT INT8-Mixed）**：`Preprocess 1.191 ms` + `Inference (H2D + enqueueV3 + D2H) 1.923 ms` + `Postprocess NMS 0.091 ms` = **`3.206 ms`**。
-> **单图精度对齐验证（C++ TRT FP16 vs Python PyTorch FP32）**：3 个检出框类别 100% 一致，最大置信度误差 **`0.0011`**，最大坐标误差 **`0.7 px`**。
-
----
-
-## 5. 快速复现指南
-
-### 5.1 导出 ONNX 与构建 TensorRT 8.6 引擎
 ```bash
-cd trt_cpp_infer
-# 1. 导出静态简化 ONNX 并跑 PyTorch vs ORT 基准
-python export_and_ort_bench.py --weights best_deploy.pt --warmup 50 --iters 500
+# 1. Build C++17 TensorRT 8.6 inference engine
+cd trt_cpp_infer && mkdir -p build && cd build
+cmake .. && make -j$(nproc)
+./yolo_trt_infer ../best_fp16.engine <image_dir> 500
 
-# 2. 构建 FP16 引擎
-trtexec --onnx=best_deploy.onnx --saveEngine=best_fp16.engine --fp16 --memPoolSize=workspace:4096
+# 2. Launch vLLM slow-path server (Ampere+: use W4A16 checkpoint; Turing sm_75: BnB 4-bit)
+bash vlm_serving/start_vllm.sh
 
-# 3. 构建 INT8+FP16 混合精度引擎（500 图类别均衡 MinMax 校准 + 敏感层 FP16 保护）
-python int8_calibrator.py \
-  --onnx best_deploy.onnx \
-  --engine best_int8_final.engine \
-  --cache calib_minmax.cache \
-  --num-calib 500 --batch-size 1 --calib-type minmax --fp16-head
+# 3. Launch FastAPI Fast-Slow Gateway
+uvicorn pipeline_gateway.app:app --host 0.0.0.0 --port 8080
 ```
-
-### 5.2 编译与运行 C++17 异步推理程序
-```bash
-cd trt_cpp_infer
-mkdir -p build && cd build
-cmake .. && make -j4
-
-# 500 帧端到端压测（50 次 Warmup）
-./yolo_trt_infer ../best_fp16.engine /data/jinhao/datasets/PCB-DET/images/test 50 500
-
-# 单图可视化推理
-./yolo_trt_infer ../best_fp16.engine /path/to/test.jpg --vis result_cpp.jpg
-```
-
----
-
-## 6. Roadmap（下一阶段）
-- [x] 项目二前半段：`PCB-DET` EDA、YOLOv11s-P2 消融实验、ONNX/ORT、TensorRT 8.6 FP16 & INT8 混合精度、C++17 异步推理与四维压测
-- [ ] 项目一：`Qwen2.5-VL-3B` 在 `MMAD` 工业异常数据集上的 `SFT (LoRA + 解冻 Aligner) + On-policy DPO` 防幻觉微调
-- [ ] 项目二后半段：`llmcompressor W4A16 Int4` 量化 + `vLLM` 服务化压测 + `YOLO + ByteTrack + FastAPI asyncio.Queue` 快慢协同网关与 3,600 帧产线削峰 Demo

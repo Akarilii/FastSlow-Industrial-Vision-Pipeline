@@ -18,3 +18,11 @@ build/
 *.o
 *.so
 .DS_Store
+
+pcb_roi_data/
+output_pcb_adapt/
+*.mp4
+__pycache__/
+*.log
+pipeline_gateway/sim_data/
+trt_cpp_infer/result_cpp_fp16.jpg
