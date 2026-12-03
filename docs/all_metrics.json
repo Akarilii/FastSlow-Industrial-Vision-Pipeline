@@ -154,19 +154,32 @@
         {"concurrency": 4, "reqs": 16, "avg_ttft_ms": 789.0, "p95_ttft_ms": 1067.9, "total_tps": 39.9, "wall_s": 19.60, "scaling": 3.41},
         {"concurrency": 8, "reqs": 16, "avg_ttft_ms": 1668.7, "p95_ttft_ms": 1792.6, "total_tps": 44.1, "wall_s": 17.74, "scaling": 3.77}
       ]
+    },
+    "vllm_pure_fp16_lossless_vit_sm75": {
+      "vram_gb_with_kv_cache": 9.43,
+      "results": [
+        {"concurrency": 1, "reqs": 16, "avg_ttft_ms": 141.0, "p95_ttft_ms": 193.4, "total_tps": 26.1, "wall_s": 29.95, "scaling_vs_c1": 1.00, "scaling_vs_hf": 2.23},
+        {"concurrency": 4, "reqs": 16, "avg_ttft_ms": 229.1, "p95_ttft_ms": 253.5, "total_tps": 98.8, "wall_s": 7.91, "scaling_vs_c1": 3.79, "scaling_vs_hf": 8.44},
+        {"concurrency": 8, "reqs": 16, "avg_ttft_ms": 407.7, "p95_ttft_ms": 412.6, "total_tps": 181.4, "wall_s": 4.31, "scaling_vs_c1": 6.95, "scaling_vs_hf": 15.50}
+      ]
     }
   },
   "block3_e2e_3600f_benchmark": {
+    "serving_mode": "vLLM Pure FP16 (Lossless ViT + Aligner + LLM)",
     "total_frames": 3600,
-    "main_thread_fps": 45.8,
-    "all_vlm_est_fps": 0.17,
-    "throughput_gain_vs_all_vlm": 269.4,
-    "avg_vlm_latency_ms": 6050.4,
-    "vlm_calls_sent": 116,
-    "vlm_calls_completed": 116,
+    "main_thread_fps": 51.8,
+    "all_vlm_est_fps": 0.43,
+    "throughput_gain_vs_all_vlm": 120.5,
+    "avg_vlm_latency_ms": 2344.8,
+    "vlm_calls_sent": 172,
+    "vlm_calls_completed": 172,
+    "vlm_confirmed_defect": 92,
+    "vlm_filtered_fp": 80,
     "dedup_skipped": 6542,
-    "queue_dropped": 140,
-    "peak_shaving_pct": 96.78,
-    "demo_gif_size_mb": 8.74
+    "queue_dropped": 84,
+    "peak_shaving_pct": 95.22,
+    "yolo_only": {"precision": 78.58, "recall": 97.81, "f1": 87.15, "false_alarm_rate": 80.0},
+    "fast_slow": {"precision": 80.27, "recall": 97.81, "f1": 88.18, "false_alarm_rate": 72.11},
+    "demo_gif_size_mb": 8.87
   }
 }

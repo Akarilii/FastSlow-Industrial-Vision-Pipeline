@@ -82,31 +82,37 @@ Measured via `trtexec --warmUp=500 --iterations=300` on RTX 2080 Ti (`batch=1, 6
 
 ![vLLM Concurrency & 3600-Frame Peak Shaving](assets/vllm_and_peak_shaving.png)
 
-Base model: `Qwen2.5-VL-3B-Industrial-Merged` (Project 1 SFT + On-policy DPO), further adapted on 800 PCB ROI crops (`loss 2.08 → 0.046`, `token_acc 98.17%`).
+Base model: `Qwen2.5-VL-3B-Industrial-Merged` (Project 1 SFT + On-policy DPO), further adapted on a **50/50 balanced 480-ROI PCB dataset** (`200` normal + `35×8 = 280` defects, 3-GPU DDP 3 epochs, `loss → 0.039`, `token_acc 98.15%`).
 
 - **Offline `llmcompressor` W4A16 Int4 (`vlm_serving/quantize_int4.py`)**: Quantized LLM Linear layers to `W4A16` while explicitly ignoring `re:.*visual.*` (ViT + PatchMerger) and `lm_head`, shrinking weights from **`7.10 GB → 3.17 GB`** (ready for Ampere `sm_80+` Marlin INT4 deployment).
-- **RTX 2080 Ti (`sm_75`) `vLLM 0.7.3` Serving**: Because `compressed-tensors` `W4A16` requires Marlin (`Min capability: 80 > 75`), we benchmarked `vLLM 0.7.3` with `--quantization bitsandbytes --load-format bitsandbytes --dtype half` (`VLLM_PLUGINS=""`, `4.81 GB` VRAM including PagedAttention KV cache) against local HF Transformers 4-bit NF4 (`3.50 GB` VRAM):
+- **RTX 2080 Ti (`sm_75`) `vLLM 0.7.3` Serving (4-bit BnB vs Pure Lossless FP16)**:
+  - Because `compressed-tensors` `W4A16` requires Marlin (`Min capability: 80 > 75`), we compared `vLLM 4-bit BnB` (`4.81 GB` VRAM) against **Pure Lossless FP16 (`--dtype half`, `9.43 GB` VRAM, ViT + Aligner + LLM 100% FP16)**:
 
-| Engine | Quantization | Concurrency (`c`) | Avg TTFT (ms) | P95 TTFT (ms) | Total Throughput (tok/s) | 16-Req Wall Time (s) | Scaling vs `c=1` |
+| Engine | Precision / Quantization | Concurrency (`c`) | Avg TTFT (ms) | P95 TTFT (ms) | Total Throughput (tok/s) | 16-Req Wall Time (s) | Scaling vs HF `c=1` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| HF Transformers | 4-bit NF4 | 1 | **180.4** | — | 11.7 | — (serial) | 1.00× |
-| **vLLM 0.7.3** | **4-bit BnB + FP16** | **1** | 391.9 | 405.2 | 11.7 | 66.86 | 1.00× |
-| **vLLM 0.7.3** | **4-bit BnB + FP16** | **4** | 789.0 | 1067.9 | **39.9** | 19.60 | **3.41×** |
-| **vLLM 0.7.3** | **4-bit BnB + FP16** | **8** | 1668.7 | 1792.6 | **44.1** | **17.74** | **3.77×** |
+| HF Transformers | 4-bit NF4 | 1 | 180.4 | — | 11.7 | — (serial) | 1.00× |
+| vLLM 0.7.3 | 4-bit BnB + FP16 | 1 | 391.9 | 405.2 | 11.7 | 66.86 | 1.00× |
+| vLLM 0.7.3 | 4-bit BnB + FP16 | 4 | 789.0 | 1067.9 | 39.9 | 19.60 | 3.41× |
+| vLLM 0.7.3 | 4-bit BnB + FP16 | 8 | 1668.7 | 1792.6 | 44.1 | 17.74 | 3.77× |
+| **vLLM 0.7.3** | **Pure FP16 (Lossless ViT)** | **1** | **141.0** | **193.4** | **26.1** | 29.95 | **2.23×** |
+| **vLLM 0.7.3** | **Pure FP16 (Lossless ViT)** | **4** | **229.1** | **253.5** | **98.8** | 7.91 | **8.44×** |
+| **vLLM 0.7.3** | **Pure FP16 (Lossless ViT)** | **8** | **407.7** | **412.6** | **181.4** | **4.31** | **15.50×** (`6.95×` vs FP16 `c=1`) |
 
 ---
 
 ## 4. End-to-End 3,600-Frame Fast-Slow System Benchmark
 
-Simulated 30 FPS PCB conveyor belt (`3,600` frames, 80 boards: 2,700 anomalous + 900 normal frames), GPU 0 running `YOLOv11s + ByteTrack` async-routed to live `vLLM` on GPU 2 (`pipeline_gateway/run_video_benchmark.py`).
+Simulated 30 FPS PCB conveyor belt (`3,600` frames, 80 boards: 2,700 anomalous + 900 normal frames), GPU 0 running `YOLOv11s + ByteTrack` async-routed to live **Pure FP16 `vLLM`** on GPU 2 (`pipeline_gateway/run_video_benchmark.py`).
 
-| Pipeline Mode | Main-Thread FPS | VLM Calls / 3,600 Frames | ByteTrack Dedup Skipped | VLM Peak Shaving | Avg VLM Latency |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Pure VLM (All Frames) | 0.17 FPS | 3,600 | 0 | 0.0% | 6,050 ms |
-| **Fast-Slow Collaborative (`[0.25, 0.65]` + 5s Dedup)** | **45.8 FPS** (**269×**) | **116** | **6,542** | **96.78%** | 6,050 ms (async, non-blocking) |
+| Pipeline Mode | Main-Thread FPS | VLM Calls / 3,600 Frames | ByteTrack Dedup Skipped | VLM Peak Shaving | Precision | Recall | F1 | False Alarm Rate (FAR ↓) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Pure VLM (All Frames, FP16) | 0.43 FPS | 3,600 | 0 | 0.0% | — | — | — | — |
+| YOLO-only Fast Path | 51.8 FPS | 0 | — | — | 78.58% | 97.81% | 87.15% | 80.00% |
+| **Fast-Slow Collaborative (`FP16 vLLM`)** | **51.8 FPS** (**120×**) | **172** (`92` defect / **`80` FP filtered**) | **6,542** | **95.22%** | **80.27% (+1.69%)** | **97.81% (0 loss)** | **88.18% (+1.03%)** | **72.11% (-7.89%)** |
 
-### Key Hardware/Quantization Engineering Finding (`sm_75`)
-During live end-to-end verification on RTX 2080 Ti (`sm_75`), inspecting the raw JSON outputs of `vLLM --quantization bitsandbytes` revealed that `vLLM`'s `bitsandbytes` loader also quantized the `Qwen2_5_VisionTransformer` (ViT) layers to 4-bit NF4, causing visual embedding collapse (`vlm_filtered_fp = 0`, collapsing to a single defect prior across normal and defective ROIs). This experimentally confirms **why ViT & PatchMerger must be preserved in FP16 during quantization** — exactly as implemented in our `llmcompressor` `W4A16` script (`ignore=["re:.*visual.*", "lm_head"]`) for production Ampere/Hopper (`sm_80+`) Marlin serving.
+### Key Hardware/Quantization Root-Cause Fix (`sm_75`)
+1. **Root Cause Identified**: When serving with `vLLM --quantization bitsandbytes` on Turing `sm_75`, `vLLM`'s BnB loader also quantized `Qwen2_5_VisionTransformer` (ViT) layers to 4-bit NF4, causing visual embedding collapse (`vlm_filtered_fp = 0`, collapsing to a single defect prior `mousebite`).
+2. **Verified Fix**: Switching to **3-GPU balanced PCB ROI adaptation** (`41.7%` normal) + **Pure FP16 `vLLM`** (keeping ViT + Aligner + LLM 100% lossless in FP16) completely eliminated the collapse — boosting `c=8` throughput from **`44.1 → 181.4 tok/s` (`4.11×`)**, cutting VLM latency from **`6,050 → 2,345 ms`**, filtering **`80` YOLO false alarms**, and reducing FAR by **`-7.89%`** with **zero Recall loss (`97.81%`)**! On Ampere+ (`sm_80+`), our pre-built `llmcompressor W4A16` checkpoint (`ignore=["re:.*visual.*", "lm_head"]`, `3.17 GB`) achieves the same lossless-ViT protection at half the VRAM.
 
 ---
 

@@ -77,7 +77,7 @@ def render_split_frame(left_frame: np.ndarray, fps_now: float, frame_idx: int, s
     cv2.rectangle(right, (0, 0), (360, 30), (35, 42, 56), -1)
     cv2.putText(
         right,
-        "SLOW: vLLM Qwen2.5-VL-3B 4-bit (Async)",
+        "SLOW: vLLM Qwen2.5-VL-3B FP16 (Async)",
         (8, 20),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.42,
@@ -424,7 +424,7 @@ def main():
     parser.add_argument("--gt-json", default="/data/jinhao/projects/project2_fast_slow_pipeline/pipeline_gateway/sim_data/pcb_line_gt.json")
     parser.add_argument("--yolo-weights", default="/data/jinhao/projects/project2_fast_slow_pipeline/trt_cpp_infer/best_deploy.pt")
     parser.add_argument("--vlm-url", default="http://127.0.0.1:8001/v1/chat/completions")
-    parser.add_argument("--vlm-model", default="qwen25-vl-pcb-int4")
+    parser.add_argument("--vlm-model", default="qwen25-vl-pcb-fp16")
     parser.add_argument("--out-json", default="/data/jinhao/projects/project2_fast_slow_pipeline/pipeline_gateway/e2e_benchmark.json")
     parser.add_argument("--out-gif", default="/data/jinhao/projects/project2_fast_slow_pipeline/assets/demo.gif")
     args = parser.parse_args()
