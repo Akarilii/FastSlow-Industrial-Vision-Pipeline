@@ -1,0 +1,144 @@
+{
+  "project": "FastSlow-Industrial-Vision-Pipeline",
+  "hardware": "NVIDIA RTX 2080 Ti (11GB, Turing sm_75) | CUDA 12.2 | TensorRT 8.6.1 | vLLM 0.7.3",
+  "block1_pcb_det_eda": {
+    "total_images": 9666,
+    "resolution": "640x640",
+    "classes": 8,
+    "train": 7693,
+    "val": 993,
+    "test": 980,
+    "small_lt_32px_pct": 88.5,
+    "tiny_lt_16px_pct": 49.1
+  },
+  "block1_yolo_ablation": [
+    {
+      "id": "Exp 0",
+      "config": "YOLOv11s Baseline (P3/P4/P5)",
+      "params_m": 9.42,
+      "gflops": 21.4,
+      "val_map50": 0.882,
+      "val_map50_95": 0.430,
+      "test_map50": 0.910,
+      "test_map50_95": 0.464,
+      "selected": true
+    },
+    {
+      "id": "Exp 1",
+      "config": "+P2 (160x160) Small-Object Head",
+      "params_m": 9.56,
+      "gflops": 28.7,
+      "val_map50": 0.898,
+      "val_map50_95": 0.439,
+      "test_map50": 0.907,
+      "test_map50_95": 0.464,
+      "selected": false
+    },
+    {
+      "id": "Exp 2",
+      "config": "+P2 + flipud + box=8.5 + dfl=2.0 + cos_lr",
+      "params_m": 9.56,
+      "gflops": 28.7,
+      "val_map50": 0.880,
+      "val_map50_95": 0.427,
+      "test_map50": 0.892,
+      "test_map50_95": 0.451,
+      "selected": false
+    }
+  ],
+  "block1_4backend_benchmark": {
+    "batch_size": 1,
+    "imgsz": 640,
+    "warmup_images": 50,
+    "eval_images": 500,
+    "backends": [
+      {
+        "backend": "PyTorch (ultralytics)",
+        "precision": "FP32",
+        "avg_latency_ms": 11.933,
+        "p99_latency_ms": 12.894,
+        "fps": 83.8,
+        "vram_mib": 354,
+        "test_map50": 0.910,
+        "speedup": 1.00
+      },
+      {
+        "backend": "ONNXRuntime GPU",
+        "precision": "FP32",
+        "avg_latency_ms": 7.214,
+        "p99_latency_ms": 7.532,
+        "fps": 138.6,
+        "vram_mib": null,
+        "test_map50": 0.910,
+        "speedup": 1.65
+      },
+      {
+        "backend": "C++17 TensorRT 8.6",
+        "precision": "FP16",
+        "avg_latency_ms": 3.308,
+        "p99_latency_ms": 3.426,
+        "fps": 302.3,
+        "vram_mib": 210,
+        "test_map50": 0.909,
+        "speedup": 3.61
+      },
+      {
+        "backend": "C++17 TensorRT 8.6",
+        "precision": "INT8-Mixed (92 sensitive layers FP16)",
+        "avg_latency_ms": 3.206,
+        "p99_latency_ms": 3.345,
+        "fps": 312.0,
+        "vram_mib": 204,
+        "test_map50": 0.899,
+        "speedup": 3.72
+      }
+    ],
+    "pure_int8_entropy_map50_before_fix": 0.806,
+    "cpp_vs_pytorch_parity": {
+      "max_conf_diff": 0.0011,
+      "max_bbox_px_diff": 0.7
+    }
+  },
+  "block3_vlm_quantization_and_serving": {
+    "pcb_roi_adaptation": {
+      "samples": 800,
+      "loss_start": 2.08,
+      "loss_end": 0.046,
+      "token_acc_pct": 98.17,
+      "train_vram_gb": 4.28
+    },
+    "llmcompressor_w4a16": {
+      "original_fp16_gb": 7.10,
+      "quantized_w4a16_gb": 3.17,
+      "ignored_modules": ["re:.*visual.*", "lm_head"],
+      "min_compute_capability_for_marlin": "sm_80"
+    },
+    "hf_4bit_baseline": {
+      "concurrency": 1,
+      "avg_ttft_ms": 180.4,
+      "tps": 11.7,
+      "peak_vram_gb": 3.50
+    },
+    "vllm_4bit_bnb_fp16_sm75": {
+      "vram_gb_with_kv_cache": 4.81,
+      "results": [
+        {"concurrency": 1, "reqs": 16, "avg_ttft_ms": 391.9, "p95_ttft_ms": 405.2, "total_tps": 11.7, "wall_s": 66.86, "scaling": 1.00},
+        {"concurrency": 4, "reqs": 16, "avg_ttft_ms": 789.0, "p95_ttft_ms": 1067.9, "total_tps": 39.9, "wall_s": 19.60, "scaling": 3.41},
+        {"concurrency": 8, "reqs": 16, "avg_ttft_ms": 1668.7, "p95_ttft_ms": 1792.6, "total_tps": 44.1, "wall_s": 17.74, "scaling": 3.77}
+      ]
+    }
+  },
+  "block3_e2e_3600f_benchmark": {
+    "total_frames": 3600,
+    "main_thread_fps": 45.8,
+    "all_vlm_est_fps": 0.17,
+    "throughput_gain_vs_all_vlm": 269.4,
+    "avg_vlm_latency_ms": 6050.4,
+    "vlm_calls_sent": 116,
+    "vlm_calls_completed": 116,
+    "dedup_skipped": 6542,
+    "queue_dropped": 140,
+    "peak_shaving_pct": 96.78,
+    "demo_gif_size_mb": 8.74
+  }
+}

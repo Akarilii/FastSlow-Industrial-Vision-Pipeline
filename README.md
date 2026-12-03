@@ -13,6 +13,8 @@ An end-to-end **Fast-Slow Collaborative Industrial Vision Quality Inspection Sys
 
 ![Quantitative Benchmark Dashboard](assets/benchmark_dashboard.png)
 
+> **Full Recorded Data Archive**: All raw measured metrics (including PyTorch, ONNXRuntime GPU `7.214 ms / 138.6 FPS`, C++ TensorRT FP16/INT8-Mixed, vLLM `c=1/4/8`, and 3,600-frame E2E benchmark) are archived in [`docs/all_metrics.json`](docs/all_metrics.json) and the full chronological log [`docs/experiment_log.md`](docs/experiment_log.md).
+
 ---
 
 ## System Architecture
@@ -40,9 +42,17 @@ Dataset: **PCB-DET** (`9,666` images `640×640`, `train 7,693 / val 993 / test 9
 | **Exp 1** | `+ P2 (160×160)` Small-Object Head | 9.56M | 28.7 | **0.898** | **0.439** | 0.907 | 0.464 | +0.5%~+1.9% on 6/7 small classes, -4.9% on large `scratch`, +47% latency |
 | **Exp 2** | `+ P2 + flipud + box=8.5 + dfl=2.0 + cos_lr` | 9.56M | 28.7 | 0.880 | 0.427 | 0.892 | 0.451 | Negative ablation (over-weighted box loss hurt localization) |
 
+### Visual Bad Case Comparison (`Baseline Exp 0` vs `Improved +P2`)
+
+![PCB-DET Bad Case Comparison](assets/pcb_badcase_compare.jpg)
+
+> **How to read this visual**: Left = `Baseline YOLOv11s (Exp 0)`, Right = `Improved YOLOv11s-P2 (Exp 1)`. **Green box** = Ground Truth (GT), **Red box + Red label** = Model Prediction. When red overlaps green cleanly, the green box sits on top with red text next to it (True Positive). Notice the long horizontal `scratch` in the upper center: `Exp 0` (`scratch 0.77`) covers the full scratch cleanly, whereas `+P2` (`scratch 0.56`) only covers the left half — visually proving why `+P2` hurt large `scratch` localization (`-4.9%`) and why `Exp 0` was chosen for deployment.
+
 ---
 
 ## 2. C++17 & TensorRT 8.6 Four-Backend Acceleration Benchmark
+
+![C++ TensorRT 4-Backend & INT8 Recovery](assets/trt_4backends_detail.png)
 
 Hardware: **RTX 2080 Ti (11 GB, `sm_75`)**, `batch=1`, `imgsz=640×640`, 50 warmup + 500 `PCB-DET/test` images (`trt_cpp_infer/`).
 
@@ -58,6 +68,8 @@ Hardware: **RTX 2080 Ti (11 GB, `sm_75`)**, `batch=1`, `imgsz=640×640`, 50 warm
 ---
 
 ## 3. Slow Path: `Qwen2.5-VL-3B` Quantization & `vLLM` Concurrency Benchmark
+
+![vLLM Concurrency & 3600-Frame Peak Shaving](assets/vllm_and_peak_shaving.png)
 
 Base model: `Qwen2.5-VL-3B-Industrial-Merged` (Project 1 SFT + On-policy DPO), further adapted on 800 PCB ROI crops (`loss 2.08 → 0.046`, `token_acc 98.17%`).
 
@@ -93,7 +105,13 @@ During live end-to-end verification on RTX 2080 Ti (`sm_75`), inspecting the raw
 FastSlow-Industrial-Vision-Pipeline/
 ├── assets/
 │   ├── demo.gif                        # Split-screen Fast-Slow conveyor demo (8.74 MB)
-│   └── benchmark_dashboard.png         # 2x2 quantitative acceptance dashboard
+│   ├── benchmark_dashboard.png         # 2x2 quantitative acceptance dashboard
+│   ├── trt_4backends_detail.png        # 4-backend FPS/latency (incl. ORT GPU) & INT8 recovery
+│   ├── vllm_and_peak_shaving.png       # vLLM c=1/4/8 TPS/TTFT & 3,600-frame peak shaving
+│   └── pcb_badcase_compare.jpg         # Baseline Exp 0 vs Improved +P2 GT/Pred visual compare
+├── docs/
+│   ├── all_metrics.json                # Machine-readable complete benchmark dataset (all blocks)
+│   └── experiment_log.md               # Full chronological experiment & debugging log
 ├── yolo_train/                         # PCB-DET EDA, P2 ablation, bad case visualization
 │   ├── eda_pcb.py
 │   ├── train_pcb.py
