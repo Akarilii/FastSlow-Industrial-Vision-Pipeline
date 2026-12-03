@@ -63,6 +63,17 @@ Hardware: **RTX 2080 Ti (11 GB, `sm_75`)**, `batch=1`, `imgsz=640×640`, 50 warm
 | **C++17 TensorRT 8.6** | **FP16** | **3.308** | **3.426** | **302.3** | **210** | **0.909 (-0.1%)** | **3.61×** |
 | **C++17 TensorRT 8.6** | **INT8-Mixed** | **3.206** | **3.345** | **312.0** | **204** | **0.899 (-1.1%)** | **3.72×** |
 
+### `trtexec` Pure Engine Breakdown (`GPU Compute Time` vs `Host Latency`)
+
+Measured via `trtexec --warmUp=500 --iterations=300` on RTX 2080 Ti (`batch=1, 640×640`):
+
+| Engine | Precision | GPU Compute Time (Mean / Median / P99) | Host Latency (Mean / Median / P99) | H2D (Mean) | D2H (Mean) | Pure Engine QPS | C++ E2E Total (incl. Pre/Post) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `best_fp16.engine` | **FP16** | **1.597 ms** / 1.580 ms / 2.060 ms | **2.187 ms** / 2.170 ms / 2.678 ms | 0.544 ms | 0.047 ms | **624.7 QPS** | 3.308 ms (302.3 FPS) |
+| `best_int8_final.engine` | **INT8-Mixed** | **1.389 ms** / 1.384 ms / 1.409 ms | **1.971 ms** / 1.965 ms / 1.999 ms | 0.536 ms | 0.045 ms | **717.7 QPS** | 3.206 ms (312.0 FPS) |
+
+> **Amdahl's Law Observation**: Pure GPU compute speeds up by `13.0%` (`1.597 → 1.389 ms`) with INT8-Mixed, while C++ E2E improves by `3.1%` (`3.308 → 3.206 ms`) because fixed PCIe transfer (`H2D+D2H ≈ 0.58 ms`) and CPU OpenCV preprocess + NMS postprocess (`≈ 1.12–1.23 ms`) dominate once GPU compute drops below 1.6 ms.
+
 > **INT8 Mixed-Precision Calibration Finding**: Pure INT8 (`batch=8`, Entropy calibrator) suffered a `-10.4%` mAP@0.5 drop (`0.910 → 0.806`) on tiny `<16×16` PCB defects. Switching to a `batch=1` 500-image class-balanced `IInt8MinMaxCalibrator` and locking 92 sensitive layers (`/model.0/`, `/model.10/`, `/model.23/` detection head) to FP16 via `OBEY_PRECISION_CONSTRAINTS` recovered `mAP@0.5` to `0.899`. Single-image C++ vs PyTorch parity: confidence diff `≤ 0.0011`, bbox diff `≤ 0.7 px`.
 
 ---

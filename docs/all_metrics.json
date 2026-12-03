@@ -94,6 +94,34 @@
       }
     ],
     "pure_int8_entropy_map50_before_fix": 0.806,
+    "trtexec_pure_engine_breakdown": {
+      "warmup_ms": 500,
+      "iterations": 300,
+      "fp16": {
+        "gpu_compute_mean_ms": 1.597,
+        "gpu_compute_median_ms": 1.580,
+        "gpu_compute_p99_ms": 2.060,
+        "host_latency_mean_ms": 2.187,
+        "host_latency_median_ms": 2.170,
+        "host_latency_p99_ms": 2.678,
+        "h2d_mean_ms": 0.544,
+        "d2h_mean_ms": 0.047,
+        "enqueue_mean_ms": 1.032,
+        "pure_qps": 624.7
+      },
+      "int8_mixed": {
+        "gpu_compute_mean_ms": 1.389,
+        "gpu_compute_median_ms": 1.384,
+        "gpu_compute_p99_ms": 1.409,
+        "host_latency_mean_ms": 1.971,
+        "host_latency_median_ms": 1.965,
+        "host_latency_p99_ms": 1.999,
+        "h2d_mean_ms": 0.536,
+        "d2h_mean_ms": 0.045,
+        "enqueue_mean_ms": 0.996,
+        "pure_qps": 717.7
+      }
+    },
     "cpp_vs_pytorch_parity": {
       "max_conf_diff": 0.0011,
       "max_bbox_px_diff": 0.7
