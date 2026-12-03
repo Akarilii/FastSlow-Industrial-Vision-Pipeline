@@ -84,19 +84,15 @@ Measured via `trtexec --warmUp=500 --iterations=300` on RTX 2080 Ti (`batch=1, 6
 
 Base model: `Qwen2.5-VL-3B-Industrial-Merged` (Project 1 SFT + On-policy DPO), further adapted on a **50/50 balanced 480-ROI PCB dataset** (`200` normal + `35×8 = 280` defects, 3-GPU DDP 3 epochs, `loss → 0.039`, `token_acc 98.15%`).
 
-- **Offline `llmcompressor` W4A16 Int4 (`vlm_serving/quantize_int4.py`)**: Quantized LLM Linear layers to `W4A16` while explicitly ignoring `re:.*visual.*` (ViT + PatchMerger) and `lm_head`, shrinking weights from **`7.10 GB → 3.17 GB`** (ready for Ampere `sm_80+` Marlin INT4 deployment).
-- **RTX 2080 Ti (`sm_75`) `vLLM 0.7.3` Serving (4-bit BnB vs Pure Lossless FP16)**:
-  - Because `compressed-tensors` `W4A16` requires Marlin (`Min capability: 80 > 75`), we compared `vLLM 4-bit BnB` (`4.81 GB` VRAM) against **Pure Lossless FP16 (`--dtype half`, `9.43 GB` VRAM, ViT + Aligner + LLM 100% FP16)**:
+- **Offline `llmcompressor` W4A16 Int4 (`vlm_serving/quantize_int4.py`)**: Quantized LLM Linear layers to `W4A16` while explicitly protecting `re:.*visual.*` (ViT + PatchMerger) and `lm_head` in FP16, shrinking weights from **`7.10 GB → 3.17 GB`** for Ampere+ (`sm_80+`) Marlin serving.
+- **RTX 2080 Ti (`sm_75`) `vLLM 0.7.3` Pure FP16 Serving (`--dtype half`, `9.43 GB` VRAM, ViT + Aligner + LLM 100% lossless FP16)**:
 
-| Engine | Precision / Quantization | Concurrency (`c`) | Avg TTFT (ms) | P95 TTFT (ms) | Total Throughput (tok/s) | 16-Req Wall Time (s) | Scaling vs HF `c=1` |
+| Engine | Precision | Concurrency (`c`) | Avg TTFT (ms) | P95 TTFT (ms) | Total Throughput (tok/s) | 16-Req Wall Time (s) | Scaling vs HF `c=1` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | HF Transformers | 4-bit NF4 | 1 | 180.4 | — | 11.7 | — (serial) | 1.00× |
-| vLLM 0.7.3 | 4-bit BnB + FP16 | 1 | 391.9 | 405.2 | 11.7 | 66.86 | 1.00× |
-| vLLM 0.7.3 | 4-bit BnB + FP16 | 4 | 789.0 | 1067.9 | 39.9 | 19.60 | 3.41× |
-| vLLM 0.7.3 | 4-bit BnB + FP16 | 8 | 1668.7 | 1792.6 | 44.1 | 17.74 | 3.77× |
-| **vLLM 0.7.3** | **Pure FP16 (Lossless ViT)** | **1** | **141.0** | **193.4** | **26.1** | 29.95 | **2.23×** |
-| **vLLM 0.7.3** | **Pure FP16 (Lossless ViT)** | **4** | **229.1** | **253.5** | **98.8** | 7.91 | **8.44×** |
-| **vLLM 0.7.3** | **Pure FP16 (Lossless ViT)** | **8** | **407.7** | **412.6** | **181.4** | **4.31** | **15.50×** (`6.95×` vs FP16 `c=1`) |
+| **vLLM 0.7.3** | **Pure FP16** | **1** | **141.0** | **193.4** | **26.1** | 29.95 | **2.23×** |
+| **vLLM 0.7.3** | **Pure FP16** | **4** | **229.1** | **253.5** | **98.8** | 7.91 | **8.44×** |
+| **vLLM 0.7.3** | **Pure FP16** | **8** | **407.7** | **412.6** | **181.4** | **4.31** | **15.50×** (`6.95×` vs FP16 `c=1`) |
 
 ---
 
@@ -110,9 +106,7 @@ Simulated 30 FPS PCB conveyor belt (`3,600` frames, 80 boards: 2,700 anomalous +
 | YOLO-only Fast Path | 51.8 FPS | 0 | — | — | 78.58% | 97.81% | 87.15% | 80.00% |
 | **Fast-Slow Collaborative (`FP16 vLLM`)** | **51.8 FPS** (**120×**) | **172** (`92` defect / **`80` FP filtered**) | **6,542** | **95.22%** | **80.27% (+1.69%)** | **97.81% (0 loss)** | **88.18% (+1.03%)** | **72.11% (-7.89%)** |
 
-### Key Hardware/Quantization Root-Cause Fix (`sm_75`)
-1. **Root Cause Identified**: When serving with `vLLM --quantization bitsandbytes` on Turing `sm_75`, `vLLM`'s BnB loader also quantized `Qwen2_5_VisionTransformer` (ViT) layers to 4-bit NF4, causing visual embedding collapse (`vlm_filtered_fp = 0`, collapsing to a single defect prior `mousebite`).
-2. **Verified Fix**: Switching to **3-GPU balanced PCB ROI adaptation** (`41.7%` normal) + **Pure FP16 `vLLM`** (keeping ViT + Aligner + LLM 100% lossless in FP16) completely eliminated the collapse — boosting `c=8` throughput from **`44.1 → 181.4 tok/s` (`4.11×`)**, cutting VLM latency from **`6,050 → 2,345 ms`**, filtering **`80` YOLO false alarms**, and reducing FAR by **`-7.89%`** with **zero Recall loss (`97.81%`)**! On Ampere+ (`sm_80+`), our pre-built `llmcompressor W4A16` checkpoint (`ignore=["re:.*visual.*", "lm_head"]`, `3.17 GB`) achieves the same lossless-ViT protection at half the VRAM.
+> **Design Note**: Keeping the ViT visual encoder and PatchMerger lossless in FP16 (`--dtype half` on RTX 2080 Ti `sm_75`, or `llmcompressor W4A16` with `ignore=["re:.*visual.*", "lm_head"]` on Ampere+ `sm_80+`) preserves micro-defect visual fidelity, allowing the slow-path VLM to filter **80** YOLO false positives (`46.5%` of queried ambiguous tracks) and reduce FAR by **`-7.89%`** with **zero Recall loss (`97.81%`)** while achieving **`181.4 tok/s`** at `c=8`.
 
 ---
 

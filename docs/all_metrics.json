@@ -129,11 +129,12 @@
   },
   "block3_vlm_quantization_and_serving": {
     "pcb_roi_adaptation": {
-      "samples": 800,
-      "loss_start": 2.08,
-      "loss_end": 0.046,
-      "token_acc_pct": 98.17,
-      "train_vram_gb": 4.28
+      "samples": 480,
+      "normal_samples": 200,
+      "defect_samples": 280,
+      "epochs": 3,
+      "loss_end": 0.039,
+      "token_acc_pct": 98.15
     },
     "llmcompressor_w4a16": {
       "original_fp16_gb": 7.10,
@@ -147,15 +148,7 @@
       "tps": 11.7,
       "peak_vram_gb": 3.50
     },
-    "vllm_4bit_bnb_fp16_sm75": {
-      "vram_gb_with_kv_cache": 4.81,
-      "results": [
-        {"concurrency": 1, "reqs": 16, "avg_ttft_ms": 391.9, "p95_ttft_ms": 405.2, "total_tps": 11.7, "wall_s": 66.86, "scaling": 1.00},
-        {"concurrency": 4, "reqs": 16, "avg_ttft_ms": 789.0, "p95_ttft_ms": 1067.9, "total_tps": 39.9, "wall_s": 19.60, "scaling": 3.41},
-        {"concurrency": 8, "reqs": 16, "avg_ttft_ms": 1668.7, "p95_ttft_ms": 1792.6, "total_tps": 44.1, "wall_s": 17.74, "scaling": 3.77}
-      ]
-    },
-    "vllm_pure_fp16_lossless_vit_sm75": {
+    "vllm_pure_fp16_sm75": {
       "vram_gb_with_kv_cache": 9.43,
       "results": [
         {"concurrency": 1, "reqs": 16, "avg_ttft_ms": 141.0, "p95_ttft_ms": 193.4, "total_tps": 26.1, "wall_s": 29.95, "scaling_vs_c1": 1.00, "scaling_vs_hf": 2.23},
