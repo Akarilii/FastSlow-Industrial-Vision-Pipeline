@@ -1,25 +1,29 @@
 {
+  "fast_path_backend": "C++ TRT FP16",
   "total_frames": 3600,
-  "main_thread_fps": 51.8,
-  "all_vlm_est_fps": 0.43,
-  "avg_vlm_latency_ms": 2344.8,
-  "vlm_calls_sent": 172,
-  "vlm_calls_completed": 172,
-  "vlm_confirmed_defect": 92,
-  "vlm_filtered_fp": 80,
-  "dedup_skipped": 6542,
-  "queue_dropped": 84,
-  "peak_shaving_pct": 95.22,
-  "yolo_only": {
-    "precision": 78.58,
-    "recall": 97.81,
-    "f1": 87.15,
-    "false_alarm_rate": 80.0
+  "total_det_boxes": 12511,
+  "fast_direct_alerts": 8809,
+  "ambiguous_candidates": 3702,
+  "main_thread_fps": 127.7,
+  "all_vlm_est_fps": 0.36,
+  "avg_vlm_latency_ms": 2780.8,
+  "vlm_calls_sent": 139,
+  "vlm_calls_completed": 139,
+  "vlm_confirmed_defect": 78,
+  "vlm_filtered_fp": 61,
+  "dedup_skipped": 3539,
+  "queue_dropped": 24,
+  "peak_shaving_pct": 96.14,
+  "fast_only": {
+    "precision": 79.44,
+    "recall": 92.74,
+    "f1": 85.58,
+    "false_alarm_rate": 72.0
   },
   "fast_slow": {
-    "precision": 80.27,
-    "recall": 97.81,
-    "f1": 88.18,
-    "false_alarm_rate": 72.11
+    "precision": 80.37,
+    "recall": 91.26,
+    "f1": 85.47,
+    "false_alarm_rate": 66.89
   }
 }

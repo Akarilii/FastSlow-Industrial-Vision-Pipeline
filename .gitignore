@@ -26,3 +26,4 @@ __pycache__/
 *.log
 pipeline_gateway/sim_data/
 trt_cpp_infer/result_cpp_fp16.jpg
+*.so

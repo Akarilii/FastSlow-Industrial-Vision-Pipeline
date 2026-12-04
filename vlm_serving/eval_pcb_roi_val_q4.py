@@ -1,0 +1,138 @@
+import json
+import re
+import time
+from pathlib import Path
+
+import torch
+from PIL import Image
+from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
+
+CLASS_NAMES = [
+    "falsecopper", "missinghole", "mousebite", "opencircuit",
+    "pinhole", "scratch", "shortcircuit", "spur",
+]
+CAND_STR = ", ".join(["none"] + CLASS_NAMES)
+SYS_PROMPT = (
+    "You are an expert industrial visual quality inspection AI. Inspect the given product image carefully "
+    'and respond ONLY with a valid JSON object matching the exact schema: '
+    '{"is_anomalous": bool, "defect_category": str, "location": str, "reasoning": str}. '
+    "Do not include markdown code fences or any extra text outside the JSON object."
+)
+USR_PROMPT = (
+    "Product category: PCB circuit board ROI.\n"
+    f"Valid defect_category values: [{CAND_STR}].\n"
+    "Inspect this industrial PCB close-up ROI and determine whether it is normal or anomalous. "
+    'If normal, set is_anomalous to false, defect_category to "none", and location to "none". '
+    "If anomalous, set is_anomalous to true, choose the exact defect_category from the valid list above, "
+    "specify the defect location, and provide concise visual reasoning.\n"
+    "Return ONLY a valid JSON object."
+)
+
+
+def parse_json_response(text: str):
+    raw = text.strip()
+    req = {"is_anomalous", "defect_category", "location", "reasoning"}
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and req.issubset(obj.keys()):
+            return True, obj
+    except Exception:
+        pass
+    m = re.search(r"\{.*\}", raw, re.DOTALL)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict) and req.issubset(obj.keys()):
+                return False, obj
+        except Exception:
+            pass
+    return False, None
+
+
+def main():
+    meta_path = Path("/data/jinhao/projects/project2_fast_slow_pipeline/vlm_serving/pcb_val_roi_eval/pcb_val_rois.jsonl")
+    out_json = Path("/data/jinhao/projects/project2_fast_slow_pipeline/vlm_serving/pcb_roi_val_metrics.json")
+    items = [json.loads(l) for l in meta_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    prev = json.loads(out_json.read_text(encoding="utf-8"))
+    prev = [r for r in prev if "error" not in r]
+
+    model_path = "/data/jinhao/models/Qwen2.5-VL-3B-PCB-Merged"
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=torch.float16,
+        llm_int8_skip_modules=["visual", "lm_head"],
+    )
+    t0 = time.time()
+    processor = AutoProcessor.from_pretrained(model_path, min_pixels=64 * 28 * 28, max_pixels=50176)
+    processor.tokenizer.padding_side = "left"
+    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+        model_path,
+        quantization_config=bnb_cfg,
+        attn_implementation="sdpa",
+        device_map="auto",
+    )
+    model.eval()
+
+    strict_ok = any_ok = tp = fp = tn = fn = cls_correct = defect_total = normal_total = 0
+    bs = 8
+    for start in range(0, len(items), bs):
+        batch = items[start : start + bs]
+        texts, imgs = [], []
+        for it in batch:
+            msgs = [
+                {"role": "system", "content": SYS_PROMPT},
+                {"role": "user", "content": [{"type": "image", "image": f"file://{it['image']}"}, {"type": "text", "text": USR_PROMPT}]},
+            ]
+            texts.append(processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
+            imgs.append(Image.open(it["image"]).convert("RGB"))
+        inputs = processor(text=texts, images=imgs, padding=True, return_tensors="pt").to(model.device)
+        with torch.no_grad():
+            gen_ids = model.generate(**inputs, max_new_tokens=96, do_sample=False)
+        decoded = processor.batch_decode([o[len(i) :] for i, o in zip(inputs.input_ids, gen_ids)], skip_special_tokens=True)
+        for it, pred_text in zip(batch, decoded):
+            is_strict, obj = parse_json_response(pred_text)
+            if is_strict:
+                strict_ok += 1
+            if obj is not None:
+                any_ok += 1
+            pred_anom = bool(obj.get("is_anomalous", False)) if obj else False
+            pred_cat = str(obj.get("defect_category", "none")).strip().lower().replace(" ", "_") if obj else "parse_error"
+            if it["gt_anomalous"]:
+                defect_total += 1
+                if obj is not None and pred_anom:
+                    tp += 1
+                    if pred_cat == it["gt_category"]:
+                        cls_correct += 1
+                else:
+                    fn += 1
+            else:
+                normal_total += 1
+                if obj is not None and pred_anom:
+                    fp += 1
+                else:
+                    tn += 1
+
+    total = len(items)
+    res = {
+        "label": "微调 + 4-bit 量化（保护 ViT/lm_head 为 FP16）",
+        "model_path": model_path,
+        "total_val_rois": total,
+        "normal_rois": normal_total,
+        "defect_rois": defect_total,
+        "json_valid_pct": round(any_ok / max(total, 1) * 100.0, 2),
+        "strict_json_pct": round(strict_ok / max(total, 1) * 100.0, 2),
+        "specificity_pct": round(tn / max(tn + fp, 1) * 100.0, 2),
+        "recall_pct": round(tp / max(tp + fn, 1) * 100.0, 2),
+        "cls_acc_pct": round(cls_correct / max(defect_total, 1) * 100.0, 2),
+        "tp": tp, "fp": fp, "tn": tn, "fn": fn, "cls_correct": cls_correct,
+        "elapsed_sec": round(time.time() - t0, 1),
+    }
+    prev.append(res)
+    out_json.write_text(json.dumps(prev, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("QUANT_VAL_DONE:", json.dumps(res, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

@@ -62,7 +62,6 @@ TrtYoloDetector::TrtYoloDetector(const std::string& engine_path,
 
     auto in_dims = engine_->getTensorShape(input_name_.c_str());
     auto out_dims = engine_->getTensorShape(output_name_.c_str());
-    // Expected: input [1, 3, H, W], output [1, 4+nc, N]
     input_h_ = in_dims.d[2];
     input_w_ = in_dims.d[3];
     num_channels_ = out_dims.d[1];
@@ -73,9 +72,10 @@ TrtYoloDetector::TrtYoloDetector(const std::string& engine_path,
     output_bytes_ = static_cast<size_t>(1) * num_channels_ * num_anchors_ * sizeof(float);
 
     CUDA_CHECK(cudaStreamCreate(&stream_));
+    CUDA_CHECK(cudaEventCreate(&ev_start_));
+    CUDA_CHECK(cudaEventCreate(&ev_stop_));
     CUDA_CHECK(cudaMalloc(&device_input_, input_bytes_));
     CUDA_CHECK(cudaMalloc(&device_output_, output_bytes_));
-    // Pinned host memory enables genuine asynchronous DMA transfers with cudaMemcpyAsync
     CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&host_input_), input_bytes_));
     CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&host_output_), output_bytes_));
 
@@ -89,6 +89,8 @@ TrtYoloDetector::TrtYoloDetector(const std::string& engine_path,
 }
 
 TrtYoloDetector::~TrtYoloDetector() {
+    if (ev_start_) cudaEventDestroy(ev_start_);
+    if (ev_stop_) cudaEventDestroy(ev_stop_);
     if (stream_) cudaStreamDestroy(stream_);
     if (device_input_) cudaFree(device_input_);
     if (device_output_) cudaFree(device_output_);
@@ -119,18 +121,15 @@ void TrtYoloDetector::preprocess(const cv::Mat& bgr_img, float& scale, int& pad_
     }
 
     cv::Mat padded;
-    if (pad_x > 0 || pad_y > 0 || new_w != input_w_ || new_h != input_h_) {
-        int top = pad_y;
-        int bottom = input_h_ - new_h - top;
-        int left = pad_x;
-        int right = input_w_ - new_w - left;
-        cv::copyMakeBorder(resized, padded, top, bottom, left, right,
+    if (new_w != input_w_ || new_h != input_h_) {
+        int pad_right = input_w_ - new_w - pad_x;
+        int pad_bottom = input_h_ - new_h - pad_y;
+        cv::copyMakeBorder(resized, padded, pad_y, pad_bottom, pad_x, pad_right,
                            cv::BORDER_CONSTANT, cv::Scalar(114, 114, 114));
     } else {
         padded = resized;
     }
 
-    // BGR -> RGB, normalize [0, 1], HWC -> CHW directly into pinned host buffer
     const int plane_size = input_h_ * input_w_;
     float* r_ptr = host_input_;
     float* g_ptr = host_input_ + plane_size;
@@ -161,7 +160,6 @@ std::vector<Detection> TrtYoloDetector::postprocess(float scale,
     scores.reserve(256);
     class_ids.reserve(256);
 
-    // Output layout is [1, 4 + nc, num_anchors] (channel-major)
     const float* cx_ptr = host_output_;
     const float* cy_ptr = host_output_ + num_anchors_;
     const float* w_ptr = host_output_ + 2 * num_anchors_;
@@ -202,7 +200,6 @@ std::vector<Detection> TrtYoloDetector::postprocess(float scale,
         class_ids.push_back(best_cls);
     }
 
-    // Class-aware NMS (offset boxes by class_id * 4096, matching Ultralytics agnostic=False)
     std::vector<cv::Rect> offset_boxes;
     offset_boxes.reserve(boxes.size());
     for (size_t i = 0; i < boxes.size(); ++i) {
@@ -240,8 +237,14 @@ std::vector<Detection> TrtYoloDetector::infer(const cv::Mat& bgr_img, FrameTimin
 
     CUDA_CHECK(cudaMemcpyAsync(device_input_, host_input_, input_bytes_,
                                cudaMemcpyHostToDevice, stream_));
+    if (timing) {
+        CUDA_CHECK(cudaEventRecord(ev_start_, stream_));
+    }
     if (!context_->enqueueV3(stream_)) {
         throw std::runtime_error("TensorRT enqueueV3 failed");
+    }
+    if (timing) {
+        CUDA_CHECK(cudaEventRecord(ev_stop_, stream_));
     }
     CUDA_CHECK(cudaMemcpyAsync(host_output_, device_output_, output_bytes_,
                                cudaMemcpyDeviceToHost, stream_));
@@ -252,7 +255,10 @@ std::vector<Detection> TrtYoloDetector::infer(const cv::Mat& bgr_img, FrameTimin
     auto t3 = Clock::now();
 
     if (timing) {
+        float gpu_ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&gpu_ms, ev_start_, ev_stop_));
         timing->preprocess_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        timing->gpu_compute_ms = static_cast<double>(gpu_ms);
         timing->inference_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
         timing->postprocess_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
         timing->total_ms = std::chrono::duration<double, std::milli>(t3 - t0).count();

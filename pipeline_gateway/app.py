@@ -2,26 +2,17 @@ import asyncio
 import base64
 import json
 import os
+import re
 import time
 from collections import deque
 from contextlib import asynccontextmanager
-from typing import Dict, List, Optional
+
 import aiohttp
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, UploadFile
-from ultralytics import YOLO
 
-YOLO_WEIGHTS = os.getenv(
-    "YOLO_WEIGHTS",
-    "/data/jinhao/projects/project2_fast_slow_pipeline/trt_cpp_infer/best_deploy.pt",
-)
-VLLM_URL = os.getenv("VLLM_URL", "http://127.0.0.1:8001/v1/chat/completions")
-VLLM_MODEL = os.getenv("VLLM_MODEL", "/data/jinhao/models/Qwen2.5-VL-3B-Industrial-W4A16")
-CONF_LOW = 0.25
-CONF_HIGH = 0.65
-COOLDOWN_SEC = 5.0
-QUEUE_MAXSIZE = 16
+from cpp_fast_tracker import CppTrtByteTrackFastPath
 
 CLASS_NAMES = [
     "falsecopper",
@@ -35,166 +26,201 @@ CLASS_NAMES = [
 ]
 CAND_STR = ", ".join(["none"] + CLASS_NAMES)
 
+SYS_PROMPT = (
+    "You are an expert industrial visual quality inspection AI. Inspect the given product image carefully "
+    'and respond ONLY with a valid JSON object matching the exact schema: '
+    '{"is_anomalous": bool, "defect_category": str, "location": str, "reasoning": str}. '
+    "Do not include markdown code fences or any extra text outside the JSON object."
+)
+USR_PROMPT = (
+    "Product category: PCB circuit board ROI.\n"
+    f"Valid defect_category values: [{CAND_STR}].\n"
+    "Inspect this industrial PCB close-up ROI and determine whether it is normal or anomalous. "
+    'If normal, set is_anomalous to false, defect_category to "none", and location to "none". '
+    "If anomalous, set is_anomalous to true, choose the exact defect_category from the valid list above, "
+    "specify the defect location, and provide concise visual reasoning.\n"
+    "Return ONLY a valid JSON object."
+)
 
-class FastSlowState:
-    def __init__(self):
-        self.yolo: Optional[YOLO] = None
-        self.queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAXSIZE)
-        self.last_vlm_trigger: Dict[int, float] = {}
-        self.latest_diagnoses: deque = deque(maxlen=50)
-        self.stats = {
-            "frames_processed": 0,
-            "fast_direct_alerts": 0,
-            "ambiguous_candidates": 0,
-            "dedup_skipped": 0,
-            "vlm_enqueued": 0,
-            "vlm_completed": 0,
-            "queue_dropped_degraded": 0,
-        }
-        self.worker_task: Optional[asyncio.Task] = None
+TRT_ENGINE = os.getenv("TRT_ENGINE_PATH", "/data/jinhao/projects/project2_fast_slow_pipeline/trt_cpp_infer/best_fp16.engine")
+PT_WEIGHTS = os.getenv("YOLO_WEIGHTS", "/data/jinhao/projects/project2_fast_slow_pipeline/trt_cpp_infer/best_deploy.pt")
+USE_PYTORCH_FALLBACK = os.getenv("USE_PYTORCH_FALLBACK", "0") == "1"
+VLM_URL = os.getenv("VLM_URL", "http://127.0.0.1:8001/v1/chat/completions")
+VLM_MODEL = os.getenv("VLM_MODEL", "qwen25-vl-pcb-fp16")
+COOLDOWN_SEC = float(os.getenv("DEDUP_COOLDOWN_SEC", "5.0"))
+QUEUE_MAXSIZE = int(os.getenv("SLOW_QUEUE_MAXSIZE", "64"))
+
+state = {
+    "fast_path": None,
+    "queue": None,
+    "workers": [],
+    "session": None,
+    "last_trigger": {},
+    "diagnoses": deque(maxlen=50),
+    "stats": {
+        "fast_backend": "C++ TRT FP16",
+        "frames_processed": 0,
+        "total_det_boxes": 0,
+        "fast_direct_alerts": 0,
+        "ambiguous_candidates": 0,
+        "dedup_skipped": 0,
+        "vlm_enqueued": 0,
+        "vlm_completed": 0,
+        "vlm_filtered_fp": 0,
+        "queue_dropped_degraded": 0,
+    },
+}
 
 
-state = FastSlowState()
-
-
-def crop_roi_b64(img: np.ndarray, box_xyxy: List[float], crop_size: int = 196) -> str:
+def crop_roi_b64(img: np.ndarray, box_xyxy, crop_size: int = 196) -> str:
     h, w = img.shape[:2]
     x1, y1, x2, y2 = box_xyxy
     cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
-    side = max(crop_size, int(max(x2 - x1, y2 - y1) * 3.0))
-    side = min(side, min(h, w))
+    side = min(max(crop_size, int(max(x2 - x1, y2 - y1) * 3.0)), min(h, w))
     rx1 = max(0, min(int(round(cx - side / 2)), w - side))
     ry1 = max(0, min(int(round(cy - side / 2)), h - side))
     roi = img[ry1 : ry1 + side, rx1 : rx1 + side]
     if roi.shape[0] != crop_size or roi.shape[1] != crop_size:
         roi = cv2.resize(roi, (crop_size, crop_size), interpolation=cv2.INTER_LINEAR)
-    ok, buf = cv2.imencode(".jpg", roi, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    ok, buf = cv2.imencode(".jpg", roi, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
     return base64.b64encode(buf.tobytes()).decode("utf-8") if ok else ""
 
 
-async def slow_path_worker():
-    timeout = aiohttp.ClientTimeout(total=30)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        while True:
-            task = await state.queue.get()
-            try:
-                prompt = (
-                    f"Product category: PCB circuit board ROI.\n"
-                    f"Valid defect_category values: [{CAND_STR}].\n"
-                    f"Fast-path YOLO suspected '{task['suspect_cls']}' (conf={task['conf']:.2f}). "
-                    f"Inspect this PCB close-up ROI and determine whether it is normal or anomalous. "
-                    f"Return ONLY a valid JSON object matching "
-                    f'{{"is_anomalous": bool, "defect_category": str, "location": str, "reasoning": str}}.'
-                )
-                payload = {
-                    "model": VLLM_MODEL,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{task['b64_roi']}"}},
-                                {"type": "text", "text": prompt},
-                            ],
-                        }
+async def slow_worker():
+    q: asyncio.Queue = state["queue"]
+    session: aiohttp.ClientSession = state["session"]
+    while True:
+        item = await q.get()
+        if item is None:
+            q.task_done()
+            break
+        payload = {
+            "model": VLM_MODEL,
+            "messages": [
+                {"role": "system", "content": SYS_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{item['b64_roi']}"}},
+                        {"type": "text", "text": USR_PROMPT},
                     ],
-                    "max_tokens": 128,
-                    "temperature": 0.0,
+                },
+            ],
+            "max_tokens": 72,
+            "temperature": 0.0,
+        }
+        t0 = time.perf_counter()
+        try:
+            async with session.post(VLM_URL, json=payload) as resp:
+                data = await resp.json()
+                raw = data["choices"][0]["message"]["content"].strip()
+            lat = (time.perf_counter() - t0) * 1000.0
+            try:
+                obj = json.loads(raw)
+            except Exception:
+                m = re.search(r"\{.*\}", raw, re.DOTALL)
+                obj = json.loads(m.group(0)) if m else {"is_anomalous": True, "defect_category": item["suspect_cls"], "reasoning": raw[:80]}
+            is_anom = bool(obj.get("is_anomalous", True))
+            if not is_anom:
+                state["stats"]["vlm_filtered_fp"] += 1
+            state["diagnoses"].appendleft(
+                {
+                    "track_id": item["track_id"],
+                    "suspect_cls": item["suspect_cls"],
+                    "fast_conf": item["fast_conf"],
+                    "vlm_result": obj,
+                    "latency_ms": round(lat, 1),
+                    "timestamp": time.time(),
                 }
-                t0 = time.perf_counter()
-                async with session.post(VLLM_URL, json=payload) as resp:
-                    data = await resp.json()
-                    raw_text = data["choices"][0]["message"]["content"]
-                latency_ms = (time.perf_counter() - t0) * 1000.0
-                try:
-                    parsed = json.loads(raw_text.strip())
-                except Exception:
-                    parsed = {"raw": raw_text}
-                state.latest_diagnoses.appendleft(
-                    {
-                        "track_id": task["track_id"],
-                        "suspect_cls": task["suspect_cls"],
-                        "fast_conf": round(task["conf"], 3),
-                        "vlm_latency_ms": round(latency_ms, 1),
-                        "diagnosis": parsed,
-                        "timestamp": time.time(),
-                    }
-                )
-                state.stats["vlm_completed"] += 1
-            except Exception as e:
-                state.latest_diagnoses.appendleft({"track_id": task["track_id"], "error": str(e)})
-            finally:
-                state.queue.task_done()
+            )
+            state["stats"]["vlm_completed"] += 1
+        except Exception as e:
+            state["diagnoses"].appendleft(
+                {
+                    "track_id": item["track_id"],
+                    "suspect_cls": item["suspect_cls"],
+                    "fast_conf": item["fast_conf"],
+                    "vlm_result": {"is_anomalous": True, "defect_category": item["suspect_cls"], "reasoning": f"Fallback: {str(e)[:60]}"},
+                    "latency_ms": 0.0,
+                    "timestamp": time.time(),
+                }
+            )
+        finally:
+            q.task_done()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    state.yolo = YOLO(YOLO_WEIGHTS)
-    state.worker_task = asyncio.create_task(slow_path_worker())
+    state["fast_path"] = CppTrtByteTrackFastPath(
+        engine_path=TRT_ENGINE,
+        pt_weights=PT_WEIGHTS,
+        conf_thresh=0.25,
+        iou_thresh=0.45,
+        use_pytorch_fallback=USE_PYTORCH_FALLBACK,
+    )
+    state["stats"]["fast_backend"] = state["fast_path"].backend_label
+    state["queue"] = asyncio.Queue(maxsize=QUEUE_MAXSIZE)
+    state["session"] = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+    state["workers"] = [asyncio.create_task(slow_worker()) for _ in range(4)]
     yield
-    if state.worker_task:
-        state.worker_task.cancel()
+    for _ in state["workers"]:
+        await state["queue"].put(None)
+    await asyncio.gather(*state["workers"])
+    await state["session"].close()
 
 
-app = FastAPI(title="FastSlow Industrial Vision Gateway", lifespan=lifespan)
+app = FastAPI(title="Fast-Slow Industrial PCB Inspection Gateway (C++17 TRT + vLLM)", lifespan=lifespan)
 
 
 @app.post("/inspect_frame")
 async def inspect_frame(file: UploadFile = File(...)):
     raw = await file.read()
     arr = np.frombuffer(raw, np.uint8)
-    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-    now = time.time()
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        return {"error": "Invalid image"}
 
-    res = state.yolo.track(
-        img, imgsz=640, conf=CONF_LOW, iou=0.45, persist=True, tracker="bytetrack.yaml", verbose=False
-    )[0]
-    state.stats["frames_processed"] += 1
+    now = time.time()
+    tracked = state["fast_path"].detect_and_track(frame)
+    state["stats"]["frames_processed"] += 1
 
     fast_alerts = []
     routed_to_vlm = []
-    if res.boxes is not None and len(res.boxes) > 0:
-        boxes = res.boxes.xyxy.cpu().numpy()
-        confs = res.boxes.conf.cpu().numpy()
-        clss = res.boxes.cls.cpu().numpy().astype(int)
-        tids = (
-            res.boxes.id.cpu().numpy().astype(int)
-            if res.boxes.id is not None
-            else np.arange(len(boxes))
-        )
-        for box, conf, cid, tid in zip(boxes, confs, clss, tids):
-            cname = CLASS_NAMES[cid] if cid < len(CLASS_NAMES) else str(cid)
-            if conf > CONF_HIGH:
-                state.stats["fast_direct_alerts"] += 1
-                fast_alerts.append({"track_id": int(tid), "cls": cname, "conf": round(float(conf), 3)})
-            elif conf >= CONF_LOW:
-                state.stats["ambiguous_candidates"] += 1
-                last_t = state.last_vlm_trigger.get(int(tid), 0.0)
-                if now - last_t < COOLDOWN_SEC:
-                    state.stats["dedup_skipped"] += 1
-                    continue
-                b64_roi = crop_roi_b64(img, box.tolist())
-                item = {"track_id": int(tid), "suspect_cls": cname, "conf": float(conf), "b64_roi": b64_roi}
+    for x1, y1, x2, y2, conf, cid, tid in tracked:
+        state["stats"]["total_det_boxes"] += 1
+        cname = CLASS_NAMES[cid] if cid < len(CLASS_NAMES) else str(cid)
+        if conf > 0.65:
+            state["stats"]["fast_direct_alerts"] += 1
+            fast_alerts.append({"track_id": tid, "cls": cname, "conf": round(conf, 3)})
+        else:
+            state["stats"]["ambiguous_candidates"] += 1
+            last_t = state["last_trigger"].get(tid, -999.0)
+            if now - last_t >= COOLDOWN_SEC:
+                state["last_trigger"][tid] = now
+                b64_roi = crop_roi_b64(frame, [x1, y1, x2, y2])
                 try:
-                    state.queue.put_nowait(item)
-                    state.last_vlm_trigger[int(tid)] = now
-                    state.stats["vlm_enqueued"] += 1
-                    routed_to_vlm.append({"track_id": int(tid), "cls": cname, "conf": round(float(conf), 3)})
+                    state["queue"].put_nowait({"track_id": tid, "suspect_cls": cname, "fast_conf": conf, "b64_roi": b64_roi})
+                    state["stats"]["vlm_enqueued"] += 1
+                    routed_to_vlm.append({"track_id": tid, "cls": cname, "conf": round(conf, 3)})
                 except asyncio.QueueFull:
-                    # Graceful degradation: never block the high-FPS fast path!
-                    state.stats["queue_dropped_degraded"] += 1
+                    state["stats"]["queue_dropped_degraded"] += 1
+                    fast_alerts.append({"track_id": tid, "cls": cname, "conf": round(conf, 3), "degraded": True})
+            else:
+                state["stats"]["dedup_skipped"] += 1
 
     return {
+        "fast_backend": state["stats"]["fast_backend"],
         "fast_alerts": fast_alerts,
         "routed_to_vlm": routed_to_vlm,
-        "queue_depth": state.queue.qsize(),
+        "queue_depth": state["queue"].qsize(),
     }
 
 
 @app.get("/stats")
 async def get_stats():
-    return {"stats": state.stats, "queue_depth": state.queue.qsize()}
+    return {"stats": state["stats"], "queue_depth": state["queue"].qsize()}
 
 
 @app.get("/latest_diagnoses")
 async def get_latest_diagnoses():
-    return {"diagnoses": list(state.latest_diagnoses)[:10]}
+    return {"diagnoses": list(state["diagnoses"])}

@@ -11,7 +11,8 @@ import aiohttp
 import cv2
 import numpy as np
 from PIL import Image
-from ultralytics import YOLO
+
+from cpp_fast_tracker import CppTrtByteTrackFastPath
 
 CLASS_NAMES = [
     "falsecopper",
@@ -24,6 +25,22 @@ CLASS_NAMES = [
     "spur",
 ]
 CAND_STR = ", ".join(["none"] + CLASS_NAMES)
+
+SYS_PROMPT = (
+    "You are an expert industrial visual quality inspection AI. Inspect the given product image carefully "
+    'and respond ONLY with a valid JSON object matching the exact schema: '
+    '{"is_anomalous": bool, "defect_category": str, "location": str, "reasoning": str}. '
+    "Do not include markdown code fences or any extra text outside the JSON object."
+)
+USR_PROMPT = (
+    "Product category: PCB circuit board ROI.\n"
+    f"Valid defect_category values: [{CAND_STR}].\n"
+    "Inspect this industrial PCB close-up ROI and determine whether it is normal or anomalous. "
+    'If normal, set is_anomalous to false, defect_category to "none", and location to "none". '
+    "If anomalous, set is_anomalous to true, choose the exact defect_category from the valid list above, "
+    "specify the defect location, and provide concise visual reasoning.\n"
+    "Return ONLY a valid JSON object."
+)
 
 
 def crop_roi_b64(img: np.ndarray, box_xyxy, crop_size: int = 196) -> str:
@@ -53,21 +70,19 @@ def parse_vlm_json(raw: str, fallback_cls: str) -> dict:
             return json.loads(m.group(0))
         except Exception:
             pass
-    # Fallback regex for truncated JSON
     is_anom = '"is_anomalous": false' not in raw.lower() and '"is_anomalous":false' not in raw.lower()
     return {"is_anomalous": is_anom, "defect_category": "none" if not is_anom else fallback_cls, "reasoning": raw[:60]}
 
 
-def render_split_frame(left_frame: np.ndarray, fps_now: float, frame_idx: int, stats: dict, recent_cards: list):
-    # Compact 740x380 layout -> crisp < 8 MB GIF on GitHub
+def render_split_frame(left_frame: np.ndarray, backend_label: str, fps_now: float, frame_idx: int, stats: dict, recent_cards: list):
     left = cv2.resize(left_frame, (380, 380), interpolation=cv2.INTER_AREA)
     cv2.rectangle(left, (0, 0), (380, 30), (20, 24, 32), -1)
     cv2.putText(
         left,
-        f"FAST: YOLO+ByteTrack | {fps_now:.1f} FPS | F#{frame_idx}",
-        (8, 20),
+        f"FAST: {backend_label}+ByteTrack | {fps_now:.1f} FPS | F#{frame_idx}",
+        (6, 20),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.42,
+        0.38,
         (0, 255, 160),
         1,
         cv2.LINE_AA,
@@ -89,7 +104,7 @@ def render_split_frame(left_frame: np.ndarray, fps_now: float, frame_idx: int, s
     shaved = (1.0 - stats["vlm_enqueued"] / max(frame_idx + 1, 1)) * 100.0
     y = 50
     summary_lines = [
-        f"Frames Processed  : {frame_idx + 1}",
+        f"Frames: {frame_idx + 1} | Total Boxes: {stats['total_det_boxes']}",
         f"Fast Direct (>0.65): {stats['fast_direct_alerts']}",
         f"Ambiguous [0.25-0.65]: {stats['ambiguous_candidates']}",
         f"ByteTrack Dedup   : {stats['dedup_skipped']} skipped",
@@ -143,15 +158,30 @@ def render_split_frame(left_frame: np.ndarray, fps_now: float, frame_idx: int, s
 async def run_pipeline(args):
     video_path = Path(args.video)
     gt_list = json.loads(Path(args.gt_json).read_text(encoding="utf-8"))
-    yolo = YOLO(args.yolo_weights)
+
+    fast_path = CppTrtByteTrackFastPath(
+        engine_path=args.trt_engine,
+        pt_weights=args.yolo_weights,
+        conf_thresh=0.25,
+        iou_thresh=0.45,
+        use_pytorch_fallback=args.use_pytorch_fallback,
+    )
+    print(f"[Pipeline] Fast Path Backend: {fast_path.backend_label}")
+
+    # Warmup C++ TRT engine (20 frames)
+    dummy = np.zeros((640, 640, 3), dtype=np.uint8)
+    for _ in range(20):
+        if not args.use_pytorch_fallback:
+            fast_path.trt_detector.infer(dummy)
 
     queue = asyncio.Queue(maxsize=64)
     last_trigger = {}
-    vlm_track_verdict = {}  # track_id -> bool (True=defect, False=normal)
+    vlm_track_verdict = {}
     recent_cards = deque(maxlen=6)
     vlm_latencies = []
 
     stats = {
+        "total_det_boxes": 0,
         "fast_direct_alerts": 0,
         "ambiguous_candidates": 0,
         "dedup_skipped": 0,
@@ -168,30 +198,15 @@ async def run_pipeline(args):
             if item is None:
                 queue.task_done()
                 break
-            sys_prompt = (
-                "You are an expert industrial visual quality inspection AI. Inspect the given product image carefully "
-                'and respond ONLY with a valid JSON object matching the exact schema: '
-                '{"is_anomalous": bool, "defect_category": str, "location": str, "reasoning": str}. '
-                "Do not include markdown code fences or any extra text outside the JSON object."
-            )
-            prompt = (
-                f"Product category: PCB circuit board ROI.\n"
-                f"Valid defect_category values: [{CAND_STR}].\n"
-                f"Inspect this industrial PCB close-up ROI and determine whether it is normal or anomalous. "
-                f'If normal, set is_anomalous to false, defect_category to "none", and location to "none". '
-                f"If anomalous, set is_anomalous to true, choose the exact defect_category from the valid list above, "
-                f"specify the defect location, and provide concise visual reasoning.\n"
-                f"Return ONLY a valid JSON object."
-            )
             payload = {
                 "model": args.vlm_model,
                 "messages": [
-                    {"role": "system", "content": sys_prompt},
+                    {"role": "system", "content": SYS_PROMPT},
                     {
                         "role": "user",
                         "content": [
                             {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{item['b64_roi']}"}},
-                            {"type": "text", "text": prompt},
+                            {"type": "text", "text": USR_PROMPT},
                         ],
                     },
                 ],
@@ -242,14 +257,12 @@ async def run_pipeline(args):
 
     timeout = aiohttp.ClientTimeout(total=45)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        # 4 concurrent async workers to hit vLLM Continuous Batching sweet spot (c=4 -> 39.9 tok/s)
-        workers = [asyncio.create_task(slow_worker(session)) for _ in range(4)]
+        # 8 concurrent async workers to hit vLLM FP16 Continuous Batching peak throughput (181.4 tok/s!)
+        workers = [asyncio.create_task(slow_worker(session)) for _ in range(8)]
 
         cap = cv2.VideoCapture(str(video_path))
         gif_frames = []
-
-        # Per-frame records for both YOLO-only and MES-reconciled Fast-Slow accuracy
-        frame_records = []  # list of (has_fast_direct, [ambiguous_track_ids], yolo_alert, gt_flag)
+        frame_records = []
 
         t_start = time.perf_counter()
         frame_idx = 0
@@ -258,75 +271,61 @@ async def run_pipeline(args):
             if not ok or frame_idx >= len(gt_list):
                 break
 
-            res = yolo.track(
-                frame, imgsz=640, conf=0.25, iou=0.45, persist=True, tracker="bytetrack.yaml", verbose=False
-            )[0]
-
+            tracked = fast_path.detect_and_track(frame)
             sim_time = frame_idx / 30.0
             yolo_alert = False
             has_fast_direct = False
             ambig_tids = []
-            # Record 80 GIF frames from f=240..1040 (every 10th frame) so live VLM cards are visible
             vis = frame.copy() if (240 <= frame_idx < 1040 and frame_idx % 10 == 0) else None
 
-            if res.boxes is not None and len(res.boxes) > 0:
-                boxes = res.boxes.xyxy.cpu().numpy()
-                confs = res.boxes.conf.cpu().numpy()
-                clss = res.boxes.cls.cpu().numpy().astype(int)
-                tids = (
-                    res.boxes.id.cpu().numpy().astype(int)
-                    if res.boxes.id is not None
-                    else np.arange(len(boxes))
-                )
-                for box, conf, cid, tid in zip(boxes, confs, clss, tids):
-                    yolo_alert = True
-                    tid = int(tid)
-                    cname = CLASS_NAMES[cid] if cid < len(CLASS_NAMES) else str(cid)
-                    if conf > 0.65:
-                        stats["fast_direct_alerts"] += 1
-                        has_fast_direct = True
+            for x1, y1, x2, y2, conf, cid, tid in tracked:
+                stats["total_det_boxes"] += 1
+                yolo_alert = True
+                cname = CLASS_NAMES[cid] if cid < len(CLASS_NAMES) else str(cid)
+                if conf > 0.65:
+                    stats["fast_direct_alerts"] += 1
+                    has_fast_direct = True
+                    box_col = (0, 0, 255)
+                else:
+                    stats["ambiguous_candidates"] += 1
+                    ambig_tids.append(tid)
+                    verdict = vlm_track_verdict.get(tid, None)
+                    if verdict is False:
+                        box_col = (0, 220, 80)
+                    elif verdict is True:
                         box_col = (0, 0, 255)
                     else:
-                        stats["ambiguous_candidates"] += 1
-                        ambig_tids.append(tid)
-                        verdict = vlm_track_verdict.get(tid, None)
-                        if verdict is False:
-                            box_col = (0, 220, 80)  # VLM filtered false alarm
-                        elif verdict is True:
-                            box_col = (0, 0, 255)  # VLM confirmed defect
+                        box_col = (0, 200, 255)
+                        last_t = last_trigger.get(tid, -999.0)
+                        if sim_time - last_t >= 5.0:
+                            b64_roi = crop_roi_b64(frame, [x1, y1, x2, y2])
+                            last_trigger[tid] = sim_time
+                            try:
+                                queue.put_nowait(
+                                    {
+                                        "track_id": tid,
+                                        "suspect_cls": cname,
+                                        "fast_conf": float(conf),
+                                        "b64_roi": b64_roi,
+                                    }
+                                )
+                                stats["vlm_enqueued"] += 1
+                            except asyncio.QueueFull:
+                                stats["queue_dropped"] += 1
                         else:
-                            box_col = (0, 200, 255)  # Pending async VLM
-                            last_t = last_trigger.get(tid, -999.0)
-                            if sim_time - last_t >= 5.0:
-                                b64_roi = crop_roi_b64(frame, box.tolist())
-                                last_trigger[tid] = sim_time
-                                try:
-                                    queue.put_nowait(
-                                        {
-                                            "track_id": tid,
-                                            "suspect_cls": cname,
-                                            "fast_conf": float(conf),
-                                            "b64_roi": b64_roi,
-                                        }
-                                    )
-                                    stats["vlm_enqueued"] += 1
-                                except asyncio.QueueFull:
-                                    stats["queue_dropped"] += 1
-                            else:
-                                stats["dedup_skipped"] += 1
+                            stats["dedup_skipped"] += 1
 
-                    if vis is not None:
-                        x1, y1, x2, y2 = map(int, box)
-                        cv2.rectangle(vis, (x1, y1), (x2, y2), box_col, 2)
-                        cv2.putText(
-                            vis,
-                            f"#{tid} {cname} {conf:.2f}",
-                            (x1, max(14, y1 - 4)),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            0.42,
-                            box_col,
-                            1,
-                        )
+                if vis is not None:
+                    cv2.rectangle(vis, (int(x1), int(y1)), (int(x2), int(y2)), box_col, 2)
+                    cv2.putText(
+                        vis,
+                        f"#{tid} {cname} {conf:.2f}",
+                        (int(x1), max(14, int(y1) - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.42,
+                        box_col,
+                        1,
+                    )
 
             frame_records.append((has_fast_direct, ambig_tids, yolo_alert, bool(gt_list[frame_idx]["is_anomalous"])))
 
@@ -336,7 +335,7 @@ async def run_pipeline(args):
             if vis is not None:
                 elapsed_now = max(time.perf_counter() - t_start, 1e-3)
                 fps_now = (frame_idx + 1) / elapsed_now
-                split = render_split_frame(vis, fps_now, frame_idx, stats, list(recent_cards))
+                split = render_split_frame(vis, fast_path.backend_label, fps_now, frame_idx, stats, list(recent_cards))
                 gif_frames.append(Image.fromarray(cv2.cvtColor(split, cv2.COLOR_BGR2RGB)).convert("P", palette=Image.ADAPTIVE, colors=128))
 
             frame_idx += 1
@@ -345,22 +344,17 @@ async def run_pipeline(args):
         fast_wall = time.perf_counter() - t_start
         main_fps = frame_idx / max(fast_wall, 1e-6)
 
-        # Drain remaining async VLM tasks cleanly so MES reconciliation has all async verdicts
         for _ in workers:
             await queue.put(None)
         await asyncio.gather(*workers)
 
-    # Compute YOLO-only vs MES-reconciled Fast-Slow metrics
-    yolo_only_preds = []
-    fast_slow_preds = []
-    gt_flags = []
+    yolo_only_preds, fast_slow_preds, gt_flags = [], [], []
     for has_direct, ambig_tids, y_alert, gt_flag in frame_records:
         yolo_only_preds.append(y_alert)
         gt_flags.append(gt_flag)
         if has_direct:
             fs_alert = True
         elif ambig_tids:
-            # An ambiguous track is kept as an alert unless VLM explicitly cleared it (False)
             fs_alert = any(vlm_track_verdict.get(t, True) for t in ambig_tids)
         else:
             fs_alert = False
@@ -384,7 +378,11 @@ async def run_pipeline(args):
     shaving_pct = (1.0 - stats["vlm_enqueued"] / max(frame_idx, 1)) * 100.0
 
     summary = {
+        "fast_path_backend": fast_path.backend_label,
         "total_frames": frame_idx,
+        "total_det_boxes": stats["total_det_boxes"],
+        "fast_direct_alerts": stats["fast_direct_alerts"],
+        "ambiguous_candidates": stats["ambiguous_candidates"],
         "main_thread_fps": round(main_fps, 1),
         "all_vlm_est_fps": round(all_vlm_fps, 2),
         "avg_vlm_latency_ms": round(avg_vlm_ms, 1),
@@ -395,11 +393,11 @@ async def run_pipeline(args):
         "dedup_skipped": stats["dedup_skipped"],
         "queue_dropped": stats["queue_dropped"],
         "peak_shaving_pct": round(shaving_pct, 2),
-        "yolo_only": {"precision": y_p, "recall": y_r, "f1": y_f1, "false_alarm_rate": y_far},
+        "fast_only": {"precision": y_p, "recall": y_r, "f1": y_f1, "false_alarm_rate": y_far},
         "fast_slow": {"precision": fs_p, "recall": fs_r, "f1": fs_f1, "false_alarm_rate": fs_far},
     }
 
-    print("\n================ 3,600-Frame End-to-End Fast-Slow Benchmark ================")
+    print("\n================ 3,600-Frame End-to-End Fast-Slow Benchmark (C++ TRT FP16) ================")
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     Path(args.out_json).write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
@@ -422,7 +420,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--video", default="/data/jinhao/projects/project2_fast_slow_pipeline/pipeline_gateway/sim_data/pcb_line_3600f.mp4")
     parser.add_argument("--gt-json", default="/data/jinhao/projects/project2_fast_slow_pipeline/pipeline_gateway/sim_data/pcb_line_gt.json")
+    parser.add_argument("--trt-engine", default="/data/jinhao/projects/project2_fast_slow_pipeline/trt_cpp_infer/best_fp16.engine")
     parser.add_argument("--yolo-weights", default="/data/jinhao/projects/project2_fast_slow_pipeline/trt_cpp_infer/best_deploy.pt")
+    parser.add_argument("--use-pytorch-fallback", action="store_true", help="Debug fallback to PyTorch YOLO instead of C++ TRT")
     parser.add_argument("--vlm-url", default="http://127.0.0.1:8001/v1/chat/completions")
     parser.add_argument("--vlm-model", default="qwen25-vl-pcb-fp16")
     parser.add_argument("--out-json", default="/data/jinhao/projects/project2_fast_slow_pipeline/pipeline_gateway/e2e_benchmark.json")

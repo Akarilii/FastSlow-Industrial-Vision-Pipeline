@@ -16,7 +16,8 @@ struct Detection {
 
 struct FrameTiming {
     double preprocess_ms = 0.0;
-    double inference_ms = 0.0;
+    double gpu_compute_ms = 0.0; // Pure enqueueV3 GPU kernel time via cudaEvent
+    double inference_ms = 0.0;   // H2D + enqueueV3 + D2H + stream sync
     double postprocess_ms = 0.0;
     double total_ms = 0.0;
 };
@@ -52,6 +53,8 @@ private:
     nvinfer1::ICudaEngine* engine_ = nullptr;
     nvinfer1::IExecutionContext* context_ = nullptr;
     cudaStream_t stream_ = nullptr;
+    cudaEvent_t ev_start_ = nullptr;
+    cudaEvent_t ev_stop_ = nullptr;
 
     std::string input_name_;
     std::string output_name_;
