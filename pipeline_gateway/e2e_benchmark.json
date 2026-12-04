@@ -4,16 +4,16 @@
   "total_det_boxes": 12511,
   "fast_direct_alerts": 8809,
   "ambiguous_candidates": 3702,
-  "main_thread_fps": 127.7,
-  "all_vlm_est_fps": 0.36,
-  "avg_vlm_latency_ms": 2780.8,
-  "vlm_calls_sent": 139,
-  "vlm_calls_completed": 139,
-  "vlm_confirmed_defect": 78,
-  "vlm_filtered_fp": 61,
+  "main_thread_fps": 121.2,
+  "all_vlm_est_fps": 0.34,
+  "avg_vlm_latency_ms": 2975.4,
+  "vlm_calls_sent": 136,
+  "vlm_calls_completed": 136,
+  "vlm_confirmed_defect": 126,
+  "vlm_filtered_fp": 10,
   "dedup_skipped": 3539,
-  "queue_dropped": 24,
-  "peak_shaving_pct": 96.14,
+  "queue_dropped": 27,
+  "peak_shaving_pct": 96.22,
   "fast_only": {
     "precision": 79.44,
     "recall": 92.74,
@@ -21,9 +21,9 @@
     "false_alarm_rate": 72.0
   },
   "fast_slow": {
-    "precision": 80.37,
-    "recall": 91.26,
-    "f1": 85.47,
-    "false_alarm_rate": 66.89
+    "precision": 80.28,
+    "recall": 92.74,
+    "f1": 86.06,
+    "false_alarm_rate": 68.33
   }
 }

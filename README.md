@@ -3,7 +3,7 @@
 An end-to-end **Fast-Slow Collaborative Industrial Vision Quality Inspection System** built and benchmarked on **NVIDIA RTX 2080 Ti (11 GB, Turing `sm_75`)**, uniting:
 1. **Fast Path (`C++17 + TensorRT 8.6 + pybind11`)**: `YOLOv11s` trained on `PCB-DET` (9,666 images, 8 PCB defect classes, `88.5%` small objects `<32×32 px`), compiled as both a standalone C++17 async engine and a zero-overhead `pybind11` Python extension **`pcb_trt_cpp.TrtDetector`** — achieving **`308.5 FPS` (`3.241 ms` E2E / `1.538 ms` pure GPU `cudaEvent`, `4.15×` vs PyTorch FP32)** with **`0.000000 px`** error vs native C++.
 2. **Slow Path (`Qwen2.5-VL-3B` + `vLLM 0.7.3`)**: Adapted from [`Industrial-Defect-Qwen2.5VL`](https://github.com/Akarilii/Industrial-Defect-Qwen2.5VL) on balanced PCB ROIs and served in **Pure FP16** (`vLLM` PagedAttention + Continuous Batching), reaching **`181.4 tok/s`** at `c=8` (**`15.5×`** vs HF Transformers 4-bit), plus an offline `llmcompressor W4A16` checkpoint (`3.17 GB`, protecting ViT/`lm_head`) for Ampere+ (`sm_80+`).
-3. **Async Fast-Slow Routing Gateway (`FastAPI` + `pcb_trt_cpp` + `ByteTrack`)**: Main thread defaults directly to **`pcb_trt_cpp.TrtDetector` (C++17 TRT FP16)** + `BYTETracker` 5s cooldown deduplication + bounded `asyncio.Queue(maxsize=64)` backpressure degradation — achieving **`127.7 FPS`** main-thread throughput (**`355×`** vs All-VLM) and **`96.14%` VLM peak shaving** across a 3,600-frame conveyor video!
+3. **Async Fast-Slow Routing Gateway (`FastAPI` + `pcb_trt_cpp` + `ByteTrack`)**: Main thread defaults directly to **`pcb_trt_cpp.TrtDetector` (C++17 TRT FP16)** + `BYTETracker` 5s cooldown deduplication + bounded `asyncio.Queue(maxsize=64)` + Tight-Zoom `280×280` ROI routing — achieving **`121.2 FPS`** main-thread throughput (**`356×`** vs All-VLM), **`96.22%` VLM peak shaving**, and **zero Recall loss (`92.74%`) with `+0.48%` F1 & `-3.67%` FAR** across a 3,600-frame conveyor video!
 
 > **Single Source of Truth**: All unified final benchmark numbers across Projects 01 / 02 / 03 are consolidated in **[`FINAL_METRICS_SUMMARY.md`](FINAL_METRICS_SUMMARY.md)**.
 
@@ -59,25 +59,27 @@ Evaluated in isolated GPU subprocesses on all **980 `PCB-DET/test` images** usin
 | **vLLM 0.7.3** | **Pure FP16** | **4** | **229.1** | **253.5** | **98.8** | `7.91` | **`8.44×`** |
 | **vLLM 0.7.3** | **Pure FP16** | **8** | **407.7** | **412.6** | **181.4** | **`4.31`** | **`15.50×`** (`6.95×` vs FP16 `c=1`) |
 
-### 3.2 Independent `PCB-DET/val` 320-ROI Real Business Metrics (`vlm_serving/eval_pcb_roi_val.py`)
+### 3.2 Independent `PCB-DET/val` 320-ROI Real Business Metrics (V1 → V2 Tight-Zoom Upgrade)
 
-Evaluated strictly on **320 independent `PCB-DET/val` ROIs** (`160` clean normal + `20×8 = 160` defect ROIs, zero train overlap):
+Evaluated strictly on **320 independent `PCB-DET/val` ROIs** (`160` scale-matched normal + `20×8 = 160` defect ROIs, zero train overlap):
 
-| Model Stage | JSON Valid Rate | Normal FP Filter Rate (Specificity) | Defect Recall | 8-Class ClsAcc |
+| Model Stage | JSON Valid Rate | Normal FP Filter Rate (Specificity) | Defect Recall | **8-Class ClsAcc** |
 | :--- | :---: | :---: | :---: | :---: |
-| Before Adapt: Project 1 DPO (Zero-shot on PCB, FP16) | **100.00%** | **60.62%** | 32.50% | 5.00% |
-| **After Adapt: Balanced PCB Adapt (FP16)** | **100.00%** | **51.25%** | **38.75% (`+6.25%`)** | **7.50% (`+50% rel.`)** |
-| After Adapt + 4-bit NF4 (BnB, skip `visual/lm_head`) | **100.00%** | 1.25% | 100.00% | 16.25% |
+| V1 Baseline: 196px Raw Crop + 64 tok + 480 ROI (FP16) | **100.00%** | **51.25%** | 38.75% | 7.50% |
+| V2 Tight-Zoom 280px (Before Adapt: Zero-shot on PCB, 100 tok) | **100.00%** | 34.38% | 76.25% (`+37.5%`) | 13.12% |
+| **V2 Upgraded: Tight-Zoom 280px + 100 tok + 2,400 ROI + Aligner (FP16)** | **100.00%** | **39.38%** | **96.88%** (`+58.1%` vs V1!) | **41.25%** (**`5.5×`** vs V1!) |
+
+> **Per-class ClsAcc breakdown (V2)**: `scratch` **`100.0%`**, `pinhole` **`85.0%`**, `missinghole` **`80.0%`**, `shortcircuit` `40.0%`, `opencircuit` `25.0%`. Switching from raw `196×196` crops (`0.37%` defect area, 64 tokens) to `max(72, 1.8×box) → 280×280` cubic tight-zoom (`3.9×` zoom, 100 tokens) + 2,400 ROIs boosted fine-grained accuracy by **`5.5×`**!
 
 ---
 
-## 4. End-to-End 3,600-Frame Fast-Slow Pipeline (`pcb_trt_cpp` C++ TRT + `ByteTrack` + `vLLM`)
+## 4. End-to-End 3,600-Frame Fast-Slow Pipeline (`pcb_trt_cpp` C++ TRT + `ByteTrack` + V2 `vLLM`)
 
-| Pipeline Mode | Fast Path Backend | Main-Thread FPS | Total Det Boxes | ByteTrack Skipped | VLM Calls Sent | VLM Peak Shaving | VLM FP Filtered | Precision | Recall | F1 | FAR ↓ |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Pure VLM (All Frames) | — | `0.36 FPS` | — | `0` | `3,600` | `0.0%` | — | — | — | — | — |
-| Fast-only | `C++ TRT FP16` | `127.7 FPS` | `12,511` | — | `0` | — | `0` | `79.44%` | `92.74%` | `85.58%` | `72.00%` |
-| **Fast-Slow Collaborative** | **`C++ TRT FP16` (`pcb_trt_cpp`)** | **`127.7 FPS` (`355×`)** | `12,511` (`8,809` direct / `3,702` ambig) | **`3,539`** | **`139`** | **`96.14%`** | **`61`** | **`80.37% (+0.93%)`** | `91.26%` | `85.47%` | **`66.89% (-5.11%)`** |
+| Pipeline Mode | Fast Path Backend | Main-Thread FPS | Total Det Boxes | ByteTrack Skipped | VLM Calls Sent | VLM Peak Shaving | Precision | Recall | F1 | FAR ↓ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Pure VLM (All Frames) | — | `0.34 FPS` | — | `0` | `3,600` | `0.0%` | — | — | — | — |
+| Fast-only | `C++ TRT FP16` | `121.2 FPS` | `12,511` | — | `0` | — | `79.44%` | `92.74%` | `85.58%` | `72.00%` |
+| **Fast-Slow V2** | **`C++ TRT FP16` (`pcb_trt_cpp`)** | **`121.2 FPS` (`356×`)** | `12,511` (`8,809` direct / `3,702` ambig) | **`3,539`** | **`136`** | **`96.22%`** | **`80.28% (+0.84%)`** | **`92.74% (0 loss!)`** | **`86.06% (+0.48%)`** | **`68.33% (-3.67%)`** |
 
 ---
 

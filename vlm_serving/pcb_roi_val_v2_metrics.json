@@ -1,0 +1,58 @@
+[
+  {
+    "label": "微调前：Project 1 DPO (Zero-shot on PCB, 280px Tight-Zoom FP16)",
+    "model_path": "/data/jinhao/models/Qwen2.5-VL-3B-Industrial-Merged",
+    "total_val_rois": 320,
+    "normal_rois": 160,
+    "defect_rois": 160,
+    "json_valid_pct": 100.0,
+    "strict_json_pct": 100.0,
+    "specificity_pct": 34.38,
+    "recall_pct": 76.25,
+    "cls_acc_pct": 13.12,
+    "per_class_acc_pct": {
+      "falsecopper": 0.0,
+      "missinghole": 15.0,
+      "mousebite": 40.0,
+      "opencircuit": 0.0,
+      "pinhole": 30.0,
+      "scratch": 0.0,
+      "shortcircuit": 20.0,
+      "spur": 0.0
+    },
+    "tp": 122,
+    "fp": 105,
+    "tn": 55,
+    "fn": 38,
+    "cls_correct": 21,
+    "elapsed_sec": 192.4
+  },
+  {
+    "label": "升级后 V2：Tight-Zoom 280px + 2,400 ROI + 解冻 Aligner (FP16)",
+    "model_path": "/data/jinhao/models/Qwen2.5-VL-3B-PCB-Merged",
+    "total_val_rois": 320,
+    "normal_rois": 160,
+    "defect_rois": 160,
+    "json_valid_pct": 100.0,
+    "strict_json_pct": 100.0,
+    "specificity_pct": 39.38,
+    "recall_pct": 96.88,
+    "cls_acc_pct": 41.25,
+    "per_class_acc_pct": {
+      "falsecopper": 0.0,
+      "missinghole": 80.0,
+      "mousebite": 0.0,
+      "opencircuit": 25.0,
+      "pinhole": 85.0,
+      "scratch": 100.0,
+      "shortcircuit": 40.0,
+      "spur": 0.0
+    },
+    "tp": 155,
+    "fp": 97,
+    "tn": 63,
+    "fn": 5,
+    "cls_correct": 66,
+    "elapsed_sec": 137.6
+  }
+]

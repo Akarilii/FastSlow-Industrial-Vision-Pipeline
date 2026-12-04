@@ -35,7 +35,7 @@ SYS_PROMPT = (
 USR_PROMPT = (
     "Product category: PCB circuit board ROI.\n"
     f"Valid defect_category values: [{CAND_STR}].\n"
-    "Inspect this industrial PCB close-up ROI and determine whether it is normal or anomalous. "
+    "Inspect this zoomed industrial PCB close-up ROI and determine whether it is normal or anomalous. "
     'If normal, set is_anomalous to false, defect_category to "none", and location to "none". '
     "If anomalous, set is_anomalous to true, choose the exact defect_category from the valid list above, "
     "specify the defect location, and provide concise visual reasoning.\n"
@@ -72,17 +72,17 @@ state = {
 }
 
 
-def crop_roi_b64(img: np.ndarray, box_xyxy, crop_size: int = 196) -> str:
+def crop_roi_b64(img: np.ndarray, box_xyxy, crop_size: int = 280) -> str:
     h, w = img.shape[:2]
     x1, y1, x2, y2 = box_xyxy
     cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
-    side = min(max(crop_size, int(max(x2 - x1, y2 - y1) * 3.0)), min(h, w))
-    rx1 = max(0, min(int(round(cx - side / 2)), w - side))
-    ry1 = max(0, min(int(round(cy - side / 2)), h - side))
+    side = min(max(72, int(round(max(x2 - x1, y2 - y1) * 1.8))), min(h, w))
+    rx1 = max(0, min(int(round(cx - side / 2.0)), w - side))
+    ry1 = max(0, min(int(round(cy - side / 2.0)), h - side))
     roi = img[ry1 : ry1 + side, rx1 : rx1 + side]
-    if roi.shape[0] != crop_size or roi.shape[1] != crop_size:
-        roi = cv2.resize(roi, (crop_size, crop_size), interpolation=cv2.INTER_LINEAR)
-    ok, buf = cv2.imencode(".jpg", roi, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    interp = cv2.INTER_CUBIC if side < crop_size else cv2.INTER_AREA
+    roi = cv2.resize(roi, (crop_size, crop_size), interpolation=interp)
+    ok, buf = cv2.imencode(".jpg", roi, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
     return base64.b64encode(buf.tobytes()).decode("utf-8") if ok else ""
 
 
